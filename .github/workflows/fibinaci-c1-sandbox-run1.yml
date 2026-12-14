@@ -1,8 +1,4 @@
 # Fibinaci C1 tests 3 and 9: the code sandbox. RUN 1 OF 2 (the sandbox by itself).
-# Written 14 Dec 2026, second version. Throwaway test code, not product code.
-# The first version ran on 14 Dec: the sandbox started on KVM and its own checks passed, but three of our
-# own checks were written wrongly (see the notes for that run). This version fixes those checks.
-#
 # WHAT THIS RUN DOES, IN ORDER
 #   A. Test 9 (sandbox stores): starts the sandbox on Valkey (instead of Redis) and on an S3-style
 #      storage stand-in (instead of MinIO), runs the sandbox's own 11 checks, writes a file from a job
@@ -18,13 +14,7 @@
 #   LibreChat is not connected here. "A write tool called from AI code is refused" needs LibreChat
 #   connected to the sandbox, and is the second file.
 #
-# HOW TO USE
-#   1. In your GitHub repository, open the folder .github/workflows and click "Add file" > "Create new file".
-#   2. Name it  fibinaci-c1-sandbox-run1.yml  and paste this whole file in. Commit.
-#   3. Actions tab > "Fibinaci C1 tests 3 and 9 - code sandbox (run 1)" > Run workflow (once).
-#   4. When it ends, green or red, open the run, scroll to Artifacts, download "c1-sandbox-run1-evidence".
-#
-# STATUS: the first version ran once on GitHub (14 Dec). This second version has not run yet.
+# STATUS: the first version ran once on GitHub (14 Dec). 
 name: Fibinaci C1 tests 3 and 9 - code sandbox (run 1)
 on:
   workflow_dispatch:
