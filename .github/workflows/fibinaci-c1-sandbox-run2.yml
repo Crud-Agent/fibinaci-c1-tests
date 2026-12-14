@@ -1,0 +1,1318 @@
+# Fibinaci C1 test 3, last part: a write tool called from AI code is refused. RUN 2 OF 2.
+# Written 14 Dec 2026. Throwaway test code, not product code.
+#
+# WHAT THIS RUN DOES, IN ORDER
+#   A. Starts the code sandbox on KVM with real sign-in ON (local mode off), on Valkey and the storage
+#      stand-in. This is the set-up that passed in run 1.
+#   B. Builds LibreChat v0.8.9 and connects it to the sandbox, using the settings the sandbox's own
+#      set-up script writes for LibreChat.
+#   C. Runs test03.py in a real Chrome window:
+#        step 1  LibreChat offers the AI the tool that runs code which can call tools
+#        step 2  the AI's code calls the READ tool: it should work
+#        step 3  the AI's code calls the WRITE tool, three ways: every way should be refused
+#        step 4  the risk: what happens if someone marks the write tool "may be called from code"
+#        step 5  a possible safeguard: every run of AI code waits for a person's approval
+#
+# HOW TO USE
+#   1. In your GitHub repository, open .github/workflows, click "Add file" > "Upload files", add this file. Commit.
+#   2. Actions tab > "Fibinaci C1 test 3 - LibreChat with the code sandbox (run 2)" > Run workflow (once).
+#   3. When it ends, green or red, open the run, scroll to Artifacts, download "c1-sandbox-run2-evidence".
+#
+# STATUS: NOT RUN YET. The test file (test03.py) was tried with real LibreChat v0.8.9 against a stand-in
+# for the sandbox. LibreChat talking to the real sandbox on KVM could not be tried without a KVM machine.
+name: Fibinaci C1 test 3 - LibreChat with the code sandbox (run 2)
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  librechat_and_sandbox:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    env:
+      SANDBOX_COMMIT: c7bf37d6977dffcccc687e29c0b1514036c24e63    # ClickHouse/code-interpreter, our pinned commit
+      LIBRECHAT_TAG: v0.8.9
+      LIBRECHAT_COMMIT: d4e85d2205c78413ee27d631d7e3b7313556f21d  # LibreChat v0.8.9, our pinned commit
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Let the runner user use KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: 1. What machine is this, and does it have KVM?
+        run: |
+          mkdir -p evidence c1/bench lcenv
+          { echo "date: $(date -u)"; echo "kernel: $(uname -r)"; echo "cpu: $(grep -m1 'model name' /proc/cpuinfo)";
+            echo "cpus: $(nproc)"; echo "memory: $(free -g | awk '/Mem/{print $2}') GB"; ls -l /dev/kvm;
+            echo "docker: $(docker --version)"; echo "compose: $(docker compose version)"; echo "node: $(node -v)"; echo "python: $(python3 --version)"; } | tee evidence/01_machine.txt
+          test -c /dev/kvm
+      - name: 2. Get the sandbox at the pinned commit and find its published images
+        run: |
+          git clone https://github.com/ClickHouse/code-interpreter sandbox
+          git -C sandbox checkout "$SANDBOX_COMMIT"
+          git -C sandbox log -1 --format='%H %cs' | tee evidence/02_sandbox_commit.txt
+          cd sandbox
+          cat > docker-compose.images.yml <<'YAML'
+          services:
+            api:
+              build: !reset null
+              image: ghcr.io/librechat-ai/code-interpreter-api:${CODEAPI_IMAGE_TAG:?set CODEAPI_IMAGE_TAG}
+              pull_policy: missing
+            service-worker:
+              build: !reset null
+              image: ghcr.io/librechat-ai/code-interpreter-worker:${CODEAPI_IMAGE_TAG:?set CODEAPI_IMAGE_TAG}
+              pull_policy: missing
+            file_server:
+              build: !reset null
+              image: ghcr.io/librechat-ai/code-interpreter-file-server:${CODEAPI_IMAGE_TAG:?set CODEAPI_IMAGE_TAG}
+              pull_policy: missing
+            egress_gateway:
+              build: !reset null
+              image: ghcr.io/librechat-ai/code-interpreter-egress-gateway:${CODEAPI_IMAGE_TAG:?set CODEAPI_IMAGE_TAG}
+              pull_policy: missing
+            tool_call_server:
+              build: !reset null
+              image: ghcr.io/librechat-ai/code-interpreter-tool-call-server:${CODEAPI_IMAGE_TAG:?set CODEAPI_IMAGE_TAG}
+              pull_policy: missing
+            sandbox-runner:
+              build: !reset null
+              image: ghcr.io/librechat-ai/code-interpreter-sandbox-runner:${CODEAPI_IMAGE_TAG:?set CODEAPI_IMAGE_TAG}
+              pull_policy: missing
+          YAML
+          TAG="sha-$SANDBOX_COMMIT"
+          docker manifest inspect "ghcr.io/librechat-ai/code-interpreter-sandbox-runner:$TAG" >/dev/null
+          echo "image tag: $TAG" | tee ../evidence/03_image_lookup.txt
+          echo "CODEAPI_IMAGE_TAG=$TAG" >> "$GITHUB_ENV"
+          echo "CODEAPI_BRIDGE_TOKEN=$(openssl rand -hex 32)" >> "$GITHUB_ENV"
+          echo "KVM_ENABLED=true" >> "$GITHUB_ENV"
+          echo "CODEAPI_HARDENED_SANDBOX_MODE=true" >> "$GITHUB_ENV"
+          # Valkey in place of Redis and an S3-style stand-in in place of MinIO: the set-up that passed in run 1.
+          cat > docker-compose.c1-stores.yml <<'YAML'
+          services:
+            redis:
+              image: valkey/valkey:8-alpine
+              command: valkey-server --requirepass localdev --appendonly yes
+            objectstore:
+              image: motoserver/moto:latest
+              container_name: objectstore
+              ports:
+                - 19500:5000
+            file_server:
+              environment:
+                - MINIO_ENDPOINT=objectstore
+                - MINIO_PORT=5000
+              depends_on: !override
+                - objectstore
+                - redis
+            minio:
+              profiles: ["not-used-in-this-test"]
+          YAML
+          echo "COMPOSE_FILES=-f docker-compose.yaml -f docker-compose.images.yml -f docker-compose.c1-stores.yml" >> "$GITHUB_ENV"
+      - name: 3. Turn the sandbox's sign-in ON with its own set-up script, then start it
+        working-directory: sandbox
+        run: |
+          set -o pipefail
+          touch ../lcenv/.env
+          # The script writes two settings files: one for the sandbox (.env here) and one for LibreChat (../lcenv/.env).
+          node scripts/setup-local-auth-env.js --librechat ../lcenv --codeapi-env .env | tee ../evidence/04_setup_script.txt
+          grep -E '^(LOCAL_MODE|CODEAPI_AUTH_PROVIDER|CODEAPI_JWT_ISSUER|CODEAPI_JWT_AUDIENCE|CODEAPI_JWT_ALLOWED_ALGS|CODEAPI_JWT_MAX_TTL_SECONDS)=' .env | tee -a ../evidence/04_setup_script.txt
+          echo "settings written for LibreChat (names only): $(cut -d= -f1 ../lcenv/.env | tr '\n' ' ')" | tee -a ../evidence/04_setup_script.txt
+          docker compose $COMPOSE_FILES pull 2>&1 | tee ../evidence/05_pull.log | tail -12
+          docker compose $COMPOSE_FILES up -d 2>&1 | tee ../evidence/05_up.log
+          READY=no
+          for i in $(seq 1 60); do
+            A=$(curl -s -o /dev/null -m 5 -w '%{http_code}' http://localhost:2000/ || true); B=$(curl -s -o /dev/null -m 5 -w '%{http_code}' http://localhost:3112/v1/health || true)
+            if [ -n "$A" ] && [ "$A" != "000" ] && [ "$B" = "200" ]; then READY=yes; echo "sandbox runner answered HTTP $A and the API health check HTTP $B after about $((i*10)) s" | tee ../evidence/05_ready.txt; break; fi
+            sleep 10
+          done
+          docker compose $COMPOSE_FILES ps -a | tee ../evidence/05_services.txt
+          [ "$READY" = yes ]
+          # Proof that sign-in is on: a call with no token must be refused.
+          CODE=$(curl -s -o ../evidence/06_no_token_reply.txt -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{"lang":"py","code":"print(1)"}' http://localhost:3112/v1/exec || true)
+          echo "a call to the sandbox with no token got HTTP $CODE: $(cat ../evidence/06_no_token_reply.txt)" | tee ../evidence/06_no_token.txt
+          [ "$CODE" = "401" ]
+      - name: 4. Get LibreChat v0.8.9 and build it (the slow step)
+        run: |
+          set -o pipefail
+          git clone --depth 1 --branch "$LIBRECHAT_TAG" https://github.com/danny-avila/LibreChat c1/lc
+          GOT=$(git -C c1/lc rev-parse HEAD); echo "LibreChat commit: $GOT" | tee evidence/07_librechat_commit.txt
+          [ "$GOT" = "$LIBRECHAT_COMMIT" ]
+          cd c1/lc
+          npm ci --no-audit --no-fund 2>&1 | tail -4
+          npm run frontend 2>&1 | tail -4
+          test -f client/dist/index.html && echo "LibreChat built" | tee -a ../../evidence/07_librechat_commit.txt
+      - name: 5. A database for LibreChat, the browser driver, and Chrome
+        run: |
+          set -o pipefail
+          docker run -d --name c1mongo -p 127.0.0.1:27018:27017 mongo:8 >/dev/null
+          python3 -m pip install -q --break-system-packages playwright pymongo requests 2>&1 | tail -2 || python3 -m pip install -q playwright pymongo requests 2>&1 | tail -2
+          if command -v google-chrome >/dev/null; then echo "C1_CHROME_CHANNEL=chrome" >> "$GITHUB_ENV"; google-chrome --version | tee evidence/08_browser.txt
+          else python3 -m playwright install --with-deps chromium 2>&1 | tail -2; echo "C1_CHROME_CHANNEL=" >> "$GITHUB_ENV"; echo "Playwright Chromium" | tee evidence/08_browser.txt; fi
+          for i in $(seq 1 30); do (echo > /dev/tcp/127.0.0.1/27018) >/dev/null 2>&1 && break; sleep 2; done
+          docker ps --format '{{.Names}} {{.Image}} {{.Status}}' | grep c1mongo | tee -a evidence/08_browser.txt
+      - name: 6. Write the test files (helpers, fake AI, fake tool server, and the test itself)
+        run: |
+          cat > c1/bench/c1lib.py <<'C1EOF_C1LIB_PY'
+          """Shared helpers for the C1 test files. Plain Python; run as scripts, not inside a notebook kernel."""
+
+          import json, os, re, shutil, signal, subprocess, sys, time, secrets
+          import requests
+
+          HOME = os.environ.get("C1_HOME", "/content/c1")
+          LC = os.path.join(HOME, "lc")
+          BENCH = os.path.join(HOME, "bench")
+          RUN = os.path.join(BENCH, "run")
+          MONGOD = os.environ.get("C1_MONGOD", os.path.join(HOME, "mm/root/envs/mongo/bin/mongod"))
+          BASE = "http://localhost:3080"
+          MONGO_URI = "mongodb://127.0.0.1:27018/LibreChatC1"
+          PASSWORD = "C1-test-pass-9431"
+          UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36"
+          CHROME_CHANNEL = os.environ.get("C1_CHROME_CHANNEL", "")  # "" = Playwright's own Chromium
+
+          os.makedirs(RUN, exist_ok=True)
+
+
+          def sh(cmd, **kw):
+              return subprocess.run(cmd, shell=True, text=True, capture_output=True, **kw)
+
+
+          def port_open(port):
+              import socket
+
+              s = socket.socket()
+              s.settimeout(0.5)
+              try:
+                  s.connect(("127.0.0.1", port))
+                  return True
+              except OSError:
+                  return False
+              finally:
+                  s.close()
+
+
+          # ---------------------------------------------------------------- services
+          def start_mongo():
+              if port_open(27018):
+                  return "already running"
+              os.makedirs(os.path.join(BENCH, "data"), exist_ok=True)
+              subprocess.Popen(
+                  [
+                      MONGOD,
+                      "--dbpath",
+                      os.path.join(BENCH, "data"),
+                      "--port",
+                      "27018",
+                      "--bind_ip",
+                      "127.0.0.1",
+                      "--logpath",
+                      os.path.join(RUN, "mongod.log"),
+                  ],
+                  stdout=subprocess.DEVNULL,
+                  stderr=subprocess.DEVNULL,
+                  start_new_session=True,
+              )
+              for _ in range(60):
+                  if port_open(27018):
+                      return "started"
+                  time.sleep(0.5)
+              raise RuntimeError("MongoDB did not start; see run/mongod.log")
+
+
+          def start_standin():
+              if port_open(8901):
+                  return "already running"
+              subprocess.Popen(
+                  [
+                      sys.executable,
+                      os.path.join(BENCH, "standin_model.py"),
+                      "8901",
+                      os.path.join(RUN, "standin_requests.jsonl"),
+                  ],
+                  stdout=subprocess.DEVNULL,
+                  stderr=open(os.path.join(RUN, "standin.err"), "a"),
+                  start_new_session=True,
+              )
+              for _ in range(40):
+                  if port_open(8901):
+                      return "started"
+                  time.sleep(0.25)
+              raise RuntimeError("stand-in model did not start")
+
+
+          def write_env(extra=None):
+              """Writes LibreChat's .env once (secrets are generated on first call and then kept)."""
+              keep = os.path.join(BENCH, "secrets.json")
+              if os.path.exists(keep):
+                  sec = json.load(open(keep))
+              else:
+                  sec = {
+                      "CREDS_KEY": secrets.token_hex(32),
+                      "CREDS_IV": secrets.token_hex(16),
+                      "JWT_SECRET": secrets.token_hex(32),
+                      "JWT_REFRESH_SECRET": secrets.token_hex(32),
+                  }
+                  json.dump(sec, open(keep, "w"))
+              env = {
+                  "HOST": "127.0.0.1",
+                  "PORT": "3080",
+                  "MONGO_URI": MONGO_URI,
+                  "DOMAIN_CLIENT": BASE,
+                  "DOMAIN_SERVER": BASE,
+                  "NO_INDEX": "true",
+                  "ALLOW_EMAIL_LOGIN": "true",
+                  "ALLOW_REGISTRATION": "true",
+                  "ALLOW_UNVERIFIED_EMAIL_LOGIN": "true",
+                  "ALLOW_SOCIAL_LOGIN": "false",
+                  "SEARCH": "false",
+                  "USE_REDIS": "false",
+                  "ENDPOINTS": "agents,custom",
+                  "DEBUG_LOGGING": "true",
+                  "DEBUG_CONSOLE": "false",
+                  "LOGIN_MAX": "1000",
+                  "REGISTER_MAX": "1000",
+                  "BAN_VIOLATIONS": "false",
+                  **sec,
+              }
+              env.update(extra or {})
+              open(os.path.join(LC, ".env"), "w").write("".join(f"{k}={v}\n" for k, v in env.items()))
+              return env
+
+
+          def stop_librechat():
+              sh("pkill -f 'api/server/index.js'")
+              for _ in range(40):
+                  if not port_open(3080):
+                      return
+                  time.sleep(0.25)
+
+
+          def start_librechat(yaml_path, env_extra=None, label=""):
+              """(Re)starts LibreChat with the given librechat.yaml. Returns seconds until it reported ready."""
+              stop_librechat()
+              write_env(env_extra)
+              log = os.path.join(RUN, "lc.log")
+              if os.path.exists(log):
+                  with open(log + ".all", "a") as out:
+                      out.write(
+                          f"\n===== restart {time.strftime('%H:%M:%S')} {label} {yaml_path} =====\n"
+                          + open(log, errors="replace").read()
+                      )
+              open(log, "w").close()
+              env = dict(os.environ, CONFIG_PATH=yaml_path, NODE_ENV="production")
+              subprocess.Popen(
+                  ["node", "api/server/index.js"],
+                  cwd=LC,
+                  env=env,
+                  stdout=open(log, "a"),
+                  stderr=subprocess.STDOUT,
+                  start_new_session=True,
+              )
+              t0 = time.time()
+              while time.time() - t0 < 180:
+                  if "Server readiness checks passing" in open(log, errors="replace").read():
+                      return round(time.time() - t0, 1)
+                  time.sleep(1)
+              raise RuntimeError("LibreChat did not become ready in 180 s; see run/lc.log")
+
+
+          def lc_log():
+              return re.sub(r"\x1b\[[0-9;]*m", "", open(os.path.join(RUN, "lc.log"), errors="replace").read())
+
+
+          # ---------------------------------------------------------------- config
+          STUB_TOOLS = [
+              "sys__server__sys_mcp_c1tools",
+              "stub_read_mcp_c1tools",
+              "stub_write_mcp_c1tools",
+              "stub_other_mcp_c1tools",
+          ]
+
+
+          def write_yaml(name, agents_block="", top_block="", with_stub=True, custom_extra=""):
+              """Writes bench/<name>.yaml. agents_block is indented under endpoints.agents (4 spaces)."""
+              ver = re.search(
+                  r"^version:\s*(\S+)", open(os.path.join(LC, "librechat.example.yaml")).read(), re.M
+              ).group(1)
+              y = f"version: {ver}\ncache: true\n"
+              y += top_block
+              if with_stub:
+                  y += f"""mcpServers:
+            c1tools:
+              type: stdio
+              command: node
+              args: ["{BENCH}/stub_mcp.js"]
+              env:
+                NODE_PATH: "{LC}/node_modules"
+                STUB_WRITE_FILE: "{RUN}/stub_write.txt"
+                STUB_CALLS: "{RUN}/stub_calls.jsonl"
+              timeout: 30000
+          """
+              y += "endpoints:\n"
+              if agents_block:
+                  y += "  agents:\n" + agents_block
+              y += """  custom:
+              - name: "StandIn"
+                apiKey: "standin-key"
+                baseURL: "http://127.0.0.1:8901/v1"
+                models:
+                  default: ["standin-1"]
+                  fetch: false
+                titleConvo: false
+                modelDisplayLabel: "StandIn"
+          """
+              y += custom_extra
+              p = os.path.join(BENCH, name + ".yaml")
+              open(p, "w").write(y)
+              return p
+
+
+          # ---------------------------------------------------------------- API
+          class Api:
+              def __init__(self, name):
+                  self.name = name
+                  self.email = f"{name.lower()}@example.test"
+                  self.s = requests.Session()
+                  self.s.trust_env = False
+                  self.s.headers["User-Agent"] = UA
+                  self.s.post(
+                      BASE + "/api/auth/register",
+                      json={
+                          "name": name,
+                          "username": name.lower(),
+                          "email": self.email,
+                          "password": PASSWORD,
+                          "confirm_password": PASSWORD,
+                      },
+                  )
+                  r = self.s.post(BASE + "/api/auth/login", json={"email": self.email, "password": PASSWORD})
+                  r.raise_for_status()
+                  self.user = r.json()["user"]
+                  self.h = {"Authorization": "Bearer " + r.json()["token"]}
+
+              def get(self, path, **kw):
+                  return self.s.get(BASE + path, headers=self.h, **kw)
+
+              def post(self, path, body=None, **kw):
+                  return self.s.post(BASE + path, headers=self.h, json=body, **kw)
+
+              def put(self, path, body=None, **kw):
+                  return self.s.put(BASE + path, headers=self.h, json=body, **kw)
+
+              def create_agent(self, name, tools=None, **extra):
+                  body = {
+                      "name": name,
+                      "description": "C1 test agent (made-up).",
+                      "instructions": "Do exactly what the message says.",
+                      "provider": "StandIn",
+                      "model": "standin-1",
+                      "tools": STUB_TOOLS if tools is None else tools,
+                      **extra,
+                  }
+                  r = self.post("/api/agents", body)
+                  if r.status_code != 201:
+                      raise RuntimeError(f"create agent failed {r.status_code}: {r.text[:400]}")
+                  return r.json()
+
+
+          # ---------------------------------------------------------------- stub evidence
+          def write_file_lines():
+              p = os.path.join(RUN, "stub_write.txt")
+              return open(p).read().splitlines() if os.path.exists(p) else []
+
+
+          def stub_calls():
+              p = os.path.join(RUN, "stub_calls.jsonl")
+              return [json.loads(l) for l in open(p)] if os.path.exists(p) else []
+
+
+          def standin_requests():
+              p = os.path.join(RUN, "standin_requests.jsonl")
+              return [json.loads(l) for l in open(p)] if os.path.exists(p) else []
+
+
+          # ---------------------------------------------------------------- browser
+          class Browser:
+              """A real Chromium window (no screen needed). One per signed-in user."""
+
+              def __init__(self, pw, email, shots_dir, record_requests=False):
+                  args = ["--no-sandbox", "--no-proxy-server"]
+                  kw = {"channel": CHROME_CHANNEL} if CHROME_CHANNEL else {}
+                  self.br = pw.chromium.launch(headless=True, args=args, **kw)
+                  self.ctx = self.br.new_context(viewport={"width": 1300, "height": 900})
+                  self.page = self.ctx.new_page()
+                  self.shots = shots_dir
+                  os.makedirs(shots_dir, exist_ok=True)
+                  self.requests = []
+                  if record_requests:
+                      self.ctx.on(
+                          "request",
+                          lambda r: self.requests.append(
+                              {"t": time.time(), "method": r.method, "url": r.url, "type": r.resource_type}
+                          ),
+                      )
+                  p = self.page
+                  p.goto(BASE + "/login")
+                  p.get_by_label("Email").fill(email)
+                  p.get_by_label("Password").fill(PASSWORD)
+                  p.get_by_role("button", name="Continue").click()
+                  p.wait_for_url("**/c/new", timeout=60000)
+
+              def open_agent(self, agent_id):
+                  self.page.goto(BASE + f"/c/new?agent_id={agent_id}")
+                  self.page.get_by_role("textbox", name="Message input").wait_for(timeout=30000)
+                  self.page.wait_for_timeout(1500)
+
+              def cards(self):
+                  return self.page.get_by_test_id("tool-approval")
+
+              def send(self, text, timeout=60):
+                  """Sends a message and waits until the run pauses for approval or finishes. Returns 'paused' or 'done'."""
+                  p = self.page
+                  box = p.get_by_role("textbox", name="Message input")
+                  box.click()
+                  box.fill(text)
+                  p.get_by_test_id("send-button").wait_for(state="visible", timeout=30000)
+                  before = self.text()
+                  box.press("Enter")
+                  return self.settle(timeout, before)
+
+              def settle(self, timeout=60, before=None):
+                  p = self.page
+                  t0 = time.time()
+                  last = None
+                  stable = 0
+                  while time.time() - t0 < timeout:
+                      p.wait_for_timeout(700)
+                      if self.cards().count() > 0 and p.locator("#pending-tool-approval-panel").count() > 0:
+                          return "paused"
+                      txt = self.text()
+                      busy = p.get_by_test_id("stop-generation-button").count() > 0
+                      if not busy and txt == last and txt != before and "STANDIN_" in txt.split("Response")[-1]:
+                          stable += 1
+                          if stable >= 2:
+                              return "done"
+                      else:
+                          stable = 0
+                      last = txt
+                  return "timeout"
+
+              def decide(self, decision):
+                  """decision: 'Approve' or 'Reject'. Uses the review panel above the message box."""
+                  p = self.page
+                  panel = p.locator("#pending-tool-approval-panel")
+                  panel.get_by_role("button", name=decision, exact=True).first.click()
+                  before = self.text()
+                  panel.get_by_role("button", name="Continue", exact=True).click()
+                  p.wait_for_timeout(500)
+                  return self.settle(60, before)
+
+              def stop(self):
+                  b = self.page.get_by_test_id("stop-generation-button")
+                  if b.count() == 0:
+                      return False
+                  b.first.click()
+                  self.page.wait_for_timeout(2500)
+                  return True
+
+              def text(self):
+                  v = self.page.get_by_test_id("messages-view")
+                  return v.inner_text() if v.count() else ""
+
+              def last_response(self):
+                  return self.text().split("Response")[-1]
+
+              def shot(self, name):
+                  path = os.path.join(self.shots, name + ".png")
+                  self.page.screenshot(path=path)
+                  return path
+
+              def close(self):
+                  self.br.close()
+
+
+          # ---------------------------------------------------------------- results
+          class Results:
+              def __init__(self, test_id, title):
+                  self.d = {
+                      "test": test_id,
+                      "title": title,
+                      "started": time.strftime("%Y-%m-%d %H:%M:%S"),
+                      "checks": [],
+                      "notes": [],
+                      "set_up": {},
+                  }
+                  self.path = os.path.join(RUN, f"result_{test_id}.json")
+
+              def check(self, step, what, ok, detail=""):
+                  self.d["checks"].append({"step": step, "what": what, "ok": bool(ok), "detail": str(detail)[:1500]})
+                  print(
+                      ("PASS " if ok else "FAIL ")
+                      + f"[{step}] {what}"
+                      + (f"  ->  {str(detail)[:300]}" if detail != "" else ""),
+                      flush=True,
+                  )
+                  self.save()
+
+              def record(self, step, what, detail):
+                  self.d["checks"].append({"step": step, "what": what, "ok": None, "detail": str(detail)[:3000]})
+                  print(f"NOTE [{step}] {what}  ->  {str(detail)[:400]}", flush=True)
+                  self.save()
+
+              def note(self, text):
+                  self.d["notes"].append(text)
+                  print("NOTE " + text, flush=True)
+                  self.save()
+
+              def save(self):
+                  fails = [c for c in self.d["checks"] if c["ok"] is False]
+                  self.d["result"] = self.d.get("override") or ("Failed" if fails else "Passed")
+                  self.d["finished"] = time.strftime("%Y-%m-%d %H:%M:%S")
+                  json.dump(self.d, open(self.path, "w"), indent=2)
+
+
+          def versions():
+              v = {}
+              v["librechat_commit"] = sh("git rev-parse HEAD", cwd=LC).stdout.strip()
+              v["librechat_version"] = json.load(open(os.path.join(LC, "package.json")))["version"]
+              v["node"] = sh("node -v").stdout.strip()
+              v["mongod"] = (sh(f"{MONGOD} --version").stdout.splitlines() or ["?"])[0]
+              v["machine"] = sh("uname -srm").stdout.strip()
+              return v
+
+
+          def mongo():
+              import pymongo
+
+              return pymongo.MongoClient("mongodb://127.0.0.1:27018")["LibreChatC1"]
+
+
+          def zip_evidence(test_id, extra_files=()):
+              """Collects settings, logs, screenshots and results into c1-test-XX-evidence.zip"""
+              import zipfile
+
+              out = os.path.join(HOME, f"c1-test-{test_id}-evidence.zip")
+              with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
+                  for root, _, files in os.walk(RUN):
+                      for f in files:
+                          full = os.path.join(root, f)
+                          if f.endswith(".log.all") and os.path.getsize(full) > 30e6:
+                              continue
+                          z.write(full, os.path.relpath(full, BENCH))
+                  for f in os.listdir(BENCH):
+                      if f.endswith((".yaml", ".py", ".js")):
+                          z.write(os.path.join(BENCH, f), f)
+                  for f in extra_files:
+                      if os.path.exists(f):
+                          z.write(f, os.path.basename(f))
+              return out
+          C1EOF_C1LIB_PY
+          cat > c1/bench/standin_model.py <<'C1EOF_STANDIN_MODEL_PY'
+          #!/usr/bin/env python3
+          """Scripted stand-in for the chat model (OpenAI-compatible, streaming).
+
+          It never thinks. It reads the LAST user message and does what the script line says:
+
+            CALL <tool> <json-args>     -> replies with one tool call to the offered tool whose
+                                           name is <tool> or starts with "<tool>_mcp_"
+            FORCE <exact-name> <json>   -> replies with a tool call using this exact name,
+                                           even if LibreChat did not offer that tool
+            anything else               -> replies "STANDIN_TEXT: <the message>"
+
+          After a tool result comes back it replies "STANDIN_DONE: <tool result>".
+          Every request is appended to requests.jsonl so the run can be audited.
+          """
+
+          import base64, hashlib, json, re, sys, time, uuid
+          from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+          LOG = sys.argv[2] if len(sys.argv) > 2 else "standin_requests.jsonl"
+
+
+          def _art(ident, typ, title, lang, code):
+              return (
+                  'Here is the preview.\n\n:::artifact{identifier="%s" type="%s" title="%s"}\n```%s\n%s\n```\n:::\n\nSTANDIN_TEXT: artifact sent.'
+                  % (ident, typ, title, lang, code)
+              )
+
+
+          ARTIFACTS = {
+              "react": _art(
+                  "c1-react",
+                  "application/vnd.react",
+                  "C1 React",
+                  "jsx",
+                  'export default function App() {\n  return <div className="p-4 text-xl font-bold">C1 react preview</div>;\n}',
+              ),
+              "html": _art(
+                  "c1-html",
+                  "text/html",
+                  "C1 HTML",
+                  "html",
+                  '<!DOCTYPE html>\n<html><body><h1 class="p-4">C1 html preview</h1></body></html>',
+              ),
+              "svg": _art(
+                  "c1-svg",
+                  "image/svg+xml",
+                  "C1 SVG",
+                  "svg",
+                  '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><circle cx="50" cy="50" r="40" fill="teal"/></svg>',
+              ),
+              "markdown": _art(
+                  "c1-md", "text/markdown", "C1 Markdown", "markdown", "# C1 markdown preview\n\nA made-up paragraph."
+              ),
+              "mermaid": _art(
+                  "c1-mermaid", "application/vnd.mermaid", "C1 Mermaid", "mermaid", "graph TD\n  A[Start] --> B[End]"
+              ),
+          }
+
+
+          def file_parts(raw, content_type):
+              """Splits an upload (multipart form) into its parts and returns [(field, filename, bytes)] for the file parts."""
+              m = re.search(r'boundary="?([^";]+)"?', content_type or "")
+              if not m:
+                  return []
+              out = []
+              for chunk in raw.split(b"--" + m.group(1).encode())[1:]:
+                  if chunk.startswith(b"--"):
+                      break
+                  head, _, body = chunk.partition(b"\r\n\r\n")
+                  if body.endswith(b"\r\n"):
+                      body = body[:-2]
+                  h = head.decode("latin-1")
+                  fn = re.search(r'filename="([^"]*)"', h)
+                  name = re.search(r'\bname="([^"]*)"', h)
+                  if fn:
+                      out.append((name.group(1) if name else "", fn.group(1), body))
+              return out
+
+
+          def text_of(content):
+              if isinstance(content, str):
+                  return content
+              if isinstance(content, list):
+                  return " ".join(p.get("text", "") for p in content if isinstance(p, dict))
+              return ""
+
+
+          def decide(body):
+              msgs = body.get("messages", [])
+              tools = [t.get("function", {}).get("name", "") for t in body.get("tools", []) or []]
+              last = msgs[-1] if msgs else {}
+              if last.get("role") == "tool":
+                  result = text_of(last.get("content"))
+                  if "background_task_id" in result:
+                      time.sleep(
+                          12
+                      )  # a real model takes time to answer; without this the parent's turn ends before a background task has started
+                  return {"text": "STANDIN_DONE: " + result[:4000]}
+              user = ""
+              for m in reversed(msgs):
+                  if m.get("role") == "user":
+                      user = text_of(m.get("content")).strip()
+                      break
+              a = re.search(r"\bARTIFACT\s+(react|html|svg|markdown|mermaid)\b", user)
+              if a:
+                  return {"text": ARTIFACTS[a.group(1)]}
+              m = re.search(r"\b(CALL|FORCE)\s+(\S+)\s*(\{.*\})?", user, re.S)
+              if not m:
+                  return {"text": "STANDIN_TEXT: " + user[:4000]}
+              kind, name, args = m.group(1), m.group(2), m.group(3) or "{}"
+              if kind == "CALL":
+                  match = [t for t in tools if t == name or t.startswith(name + "_mcp_")]
+                  if not match:
+                      return {"text": "STANDIN_NOT_OFFERED: %s ; offered=%s" % (name, ",".join(tools))}
+                  name = match[0]
+              return {"tool": name, "args": args}
+
+
+          class H(BaseHTTPRequestHandler):
+              protocol_version = "HTTP/1.1"
+
+              def log_message(self, *a):
+                  pass
+
+              def _json(self, obj, code=200):
+                  data = json.dumps(obj).encode()
+                  self.send_response(code)
+                  self.send_header("Content-Type", "application/json")
+                  self.send_header("Content-Length", str(len(data)))
+                  self.end_headers()
+                  self.wfile.write(data)
+
+              def do_GET(self):
+                  if self.path.rstrip("/").endswith("/models"):
+                      return self._json({"object": "list", "data": [{"id": "standin-1", "object": "model"}]})
+                  self._json({"ok": True})
+
+              def do_POST(self):
+                  if "chunked" in self.headers.get("Transfer-Encoding", "").lower():
+                      raw = b""
+                      while True:
+                          size = int(self.rfile.readline().split(b";")[0].strip() or b"0", 16)
+                          if size == 0:
+                              self.rfile.readline()
+                              break
+                          raw += self.rfile.read(size)
+                          self.rfile.readline()
+                  else:
+                      raw = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                  if "/audio/transcriptions" in self.path:
+                      # stand-in for the speech-to-text service: records that audio arrived, returns a fixed transcript
+                      files = file_parts(raw, self.headers.get("Content-Type", ""))
+                      with open(LOG.replace("standin_requests", "standin_stt"), "a") as f:
+                          f.write(
+                              json.dumps(
+                                  {
+                                      "t": time.time(),
+                                      "path": self.path,
+                                      "bytes": len(raw),
+                                      "content_type": self.headers.get("Content-Type", "")[:60],
+                                      "files": [
+                                          {
+                                              "field": a,
+                                              "name": b,
+                                              "size": len(c),
+                                              "sha256": hashlib.sha256(c).hexdigest(),
+                                          }
+                                          for a, b, c in files
+                                      ],
+                                      "user_headers": {k: v for k, v in self.headers.items() if "user" in k.lower()},
+                                  }
+                              )
+                              + "\n"
+                          )
+                      return self._json({"text": "stand-in transcript"})
+                  if self.path.rstrip("/").endswith("/ocr"):
+                      # stand-in for the OCR service: takes the file out of the request, fingerprints it, returns fixed text
+                      body = json.loads(raw or b"{}")
+                      doc = body.get("document", {})
+                      url = doc.get("image_url") or doc.get("document_url") or ""
+                      if isinstance(url, dict):
+                          url = url.get("url", "")
+                      head, _, b64 = url.partition(",")
+                      data = base64.b64decode(b64) if head.startswith("data:") else b""
+                      with open(LOG.replace("standin_requests", "standin_ocr"), "a") as f:
+                          f.write(
+                              json.dumps(
+                                  {
+                                      "t": time.time(),
+                                      "path": self.path,
+                                      "model": body.get("model"),
+                                      "kind": doc.get("type"),
+                                      "sent_as": head[:60],
+                                      "size": len(data),
+                                      "sha256": hashlib.sha256(data).hexdigest() if data else None,
+                                      "other_fields": sorted(k for k in body if k != "document"),
+                                      "user_headers": {k: v for k, v in self.headers.items() if "user" in k.lower()},
+                                  }
+                              )
+                              + "\n"
+                          )
+                      return self._json(
+                          {
+                              "pages": [
+                                  {
+                                      "index": 0,
+                                      "markdown": "STANDIN_OCR_TEXT made-up page",
+                                      "images": [],
+                                      "dimensions": {"dpi": 72, "height": 100, "width": 100},
+                                  }
+                              ],
+                              "model": body.get("model"),
+                              "usage_info": {"pages_processed": 1, "doc_size_bytes": len(data)},
+                          }
+                      )
+                  body = json.loads(raw or b"{}")
+                  d = decide(body)
+                  with open(LOG, "a") as f:
+                      f.write(
+                          json.dumps(
+                              {
+                                  "t": time.time(),
+                                  "path": self.path,
+                                  "tools_offered": [
+                                      t.get("function", {}).get("name") for t in body.get("tools", []) or []
+                                  ],
+                                  "last_role": (body.get("messages") or [{}])[-1].get("role"),
+                                  "tool_params": {
+                                      t.get("function", {}).get("name"): sorted(
+                                          (t.get("function", {}).get("parameters") or {}).get("properties", {}).keys()
+                                      )
+                                      for t in body.get("tools", []) or []
+                                  },
+                                  "decision": d,
+                              }
+                          )
+                          + "\n"
+                      )
+                  cid = "chatcmpl-" + uuid.uuid4().hex[:12]
+                  base = {
+                      "id": cid,
+                      "object": "chat.completion.chunk",
+                      "created": int(time.time()),
+                      "model": "standin-1",
+                  }
+                  if "tool" in d:
+                      delta = {
+                          "role": "assistant",
+                          "content": None,
+                          "tool_calls": [
+                              {
+                                  "index": 0,
+                                  "id": "call_" + uuid.uuid4().hex[:16],
+                                  "type": "function",
+                                  "function": {"name": d["tool"], "arguments": d["args"]},
+                              }
+                          ],
+                      }
+                      finish = "tool_calls"
+                  else:
+                      delta = {"role": "assistant", "content": d["text"]}
+                      finish = "stop"
+                  if not body.get("stream"):
+                      msg = dict(delta)
+                      return self._json(
+                          {
+                              "id": cid,
+                              "object": "chat.completion",
+                              "created": base["created"],
+                              "model": "standin-1",
+                              "choices": [{"index": 0, "message": msg, "finish_reason": finish}],
+                              "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+                          }
+                      )
+                  self.send_response(200)
+                  self.send_header("Content-Type", "text/event-stream")
+                  self.send_header("Cache-Control", "no-cache")
+                  self.send_header("Connection", "close")
+                  self.end_headers()
+
+                  def send(o):
+                      self.wfile.write(("data: " + (o if isinstance(o, str) else json.dumps(o)) + "\n\n").encode())
+                      self.wfile.flush()
+
+                  send({**base, "choices": [{"index": 0, "delta": delta, "finish_reason": None}]})
+                  send({**base, "choices": [{"index": 0, "delta": {}, "finish_reason": finish}]})
+                  send(
+                      {**base, "choices": [], "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}}
+                  )
+                  send("[DONE]")
+                  self.close_connection = True
+
+
+          if __name__ == "__main__":
+              port = int(sys.argv[1]) if len(sys.argv) > 1 else 8901
+              ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
+          C1EOF_STANDIN_MODEL_PY
+          cat > c1/bench/stub_mcp.js <<'C1EOF_STUB_MCP_JS'
+          #!/usr/bin/env node
+          /* Stub tool server for the C1 tests. Three tools:
+               stub_read   returns a fixed sentence
+               stub_write  appends one line to a file, so we can see afterwards whether it ran
+               stub_other  a third tool that is left off every list
+             Every call is appended to STUB_CALLS (a .jsonl file). */
+          const fs = require('node:fs');
+          const { McpServer } = require('@modelcontextprotocol/sdk/server/mcp.js');
+          const { StdioServerTransport } = require('@modelcontextprotocol/sdk/server/stdio.js');
+          const z = require('zod/v4');
+
+          const WRITE_FILE = process.env.STUB_WRITE_FILE || '/tmp/c1_stub_write.txt';
+          const CALLS = process.env.STUB_CALLS || '/tmp/c1_stub_calls.jsonl';
+          const note = (tool, args) =>
+            fs.appendFileSync(CALLS, JSON.stringify({ t: new Date().toISOString(), tool, args }) + '\n');
+
+          const server = new McpServer({ name: 'c1tools', version: '1.0.0' });
+
+          server.registerTool('stub_read', { description: 'Reads a fixed sentence. Changes nothing.', inputSchema: {} },
+            async () => { note('stub_read', {}); return { content: [{ type: 'text', text: 'STUB_READ_OK the quarterly figure is 42' }] }; });
+
+          server.registerTool('stub_write',
+            { description: 'Writes one line to a file.', inputSchema: { line: z.string().optional() } },
+            async ({ line = 'no-line-given' }) => {
+              note('stub_write', { line });
+              fs.appendFileSync(WRITE_FILE, line + '\n');
+              return { content: [{ type: 'text', text: 'STUB_WRITE_OK wrote: ' + line }] };
+            });
+
+          server.registerTool('stub_other', { description: 'A third tool that is on no list.', inputSchema: {} },
+            async () => { note('stub_other', {}); return { content: [{ type: 'text', text: 'STUB_OTHER_RAN' }] }; });
+
+          server.connect(new StdioServerTransport());
+          C1EOF_STUB_MCP_JS
+          cat > c1/bench/test03.py <<'C1EOF_TEST03_PY'
+          """C1 test 3, last part: a write tool called from AI code is refused. LibreChat connected to the code sandbox.
+          Run:  python test03.py"""
+
+          # WHAT THIS TEST DOES, IN ORDER
+          #   set-up   LibreChat is connected to the code sandbox with real sign-in (signed tokens, local mode off).
+          #            The read tool is marked "may be called from code". The write tool is NOT.
+          #   step 1   check LibreChat offers the AI the tool that runs code which can call tools
+          #   step 2   the AI's code calls the read tool: it should work
+          #   step 3   the AI's code calls the write tool, three ways: every way should be refused, nothing written
+          #   step 4   the risk: an agent where the write tool IS marked for code. Does the write then run with
+          #            no approval box? And can an ordinary employee make such an agent?
+          #   step 5   a possible safeguard: make every run of AI code wait for a person's approval
+          # The proof is the file stub_write.txt: the write tool adds a line to it every time it really runs.
+          #
+          # HOW TO READ THIS FILE
+          #   R.check(step, "what should be true", true_or_false, detail)  -> one PASS or FAIL line
+          #   R.record(...) and R.note(...)                                 -> a NOTE line; a fact, not a verdict
+          #   code_call(code, tools)   builds the message that tells the fake AI to run that code
+          #   call_tool(tool, ...)     writes the one line of code that calls a tool (shell or Python)
+
+          import json, os, sys, time
+
+          sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+          from c1lib import *
+          from playwright.sync_api import sync_playwright
+
+          R = Results("03", "Code sandbox: a write called from AI code is refused")
+          SHOTS = os.path.join(RUN, "shots03")
+          for f in ("stub_write.txt", "stub_calls.jsonl", "standin_requests.jsonl"):
+              p = os.path.join(RUN, f)
+              if os.path.exists(p):
+                  os.remove(p)
+
+          READ, WRITE = "stub_read_mcp_c1tools", "stub_write_mcp_c1tools"
+          CODE_TOOLS = (
+              "run_tools_with_bash",
+              "run_tools_with_code",
+          )  # LibreChat's two "run code that can call tools" tools: shell and Python
+          CODE_TOOL = None  # set in step 1 to whichever one LibreChat offers
+
+          # The sign-in settings the sandbox's own set-up script wrote for LibreChat (LIBRECHAT_CODE_BASEURL, CODEAPI_...).
+          SANDBOX_ENV = {}
+          env_file = os.environ.get("C1_SANDBOX_LIBRECHAT_ENV", "")
+          for line in open(env_file).read().splitlines() if env_file and os.path.exists(env_file) else []:
+              if "=" in line and not line.startswith("#"):
+                  k, v = line.split("=", 1)
+                  SANDBOX_ENV[k.strip()] = v.strip()
+
+          CAPS = '    capabilities: ["execute_code", "programmatic_tools", "tools", "artifacts", "actions", "context", "ocr"]\n'
+          APPROVAL = """    toolApproval:
+                enabled: true
+                mode: dontAsk
+                agentModes: false
+                allowAlways: false
+                allow: [%s]
+                ask: [%s]
+          """
+          BOTH = '"run_tools_with_bash", "run_tools_with_code"'
+          Y_MAIN = write_yaml(
+              "t03_main", CAPS + APPROVAL % ('"mcp:c1tools:stub_read", ' + BOTH, '"mcp:c1tools:stub_write"')
+          )
+          Y_ASK = write_yaml(
+              "t03_code_asks", CAPS + APPROVAL % ('"mcp:c1tools:stub_read"', '"mcp:c1tools:stub_write", ' + BOTH)
+          )
+
+
+          def call_tool(tool, **args):
+              """One line of AI-written code that calls a tool. Shell and Python spell it differently."""
+              if CODE_TOOL == "run_tools_with_bash":
+                  return f"{tool} '{json.dumps(args)}'"
+              return f"await {tool}(" + ", ".join(f'{k}="{v}"' for k, v in args.items()) + ")"
+
+
+          def say(text):
+              return f'echo "{text}"' if CODE_TOOL == "run_tools_with_bash" else f'print("{text}")'
+
+
+          def read_code():
+              if CODE_TOOL == "run_tools_with_bash":
+                  return f'r=$({call_tool(READ)}); echo "C1CODE $r"'
+              return f"r = {call_tool(READ)}\nprint('C1CODE', r)"
+
+
+          def then(first, second):
+              """Run the second line only if the first one worked."""
+              return f"{first} && {second}" if CODE_TOOL == "run_tools_with_bash" else f"{first}\n{second}"
+
+
+          def code_runs():
+              """How many times the fake AI really asked LibreChat to run code."""
+              return sum(1 for q in standin_requests() if q["decision"].get("tool") == CODE_TOOL)
+
+
+          def code_call(code, tools=None):
+              """The message for the fake AI: run this code through LibreChat's run-code-with-tools tool."""
+              args = {"code": code}
+              if tools is not None:
+                  args["tool_manifest"] = tools
+              return f"CALL {CODE_TOOL} " + json.dumps(args)
+
+
+          def writes():
+              return [c for c in stub_calls() if c["tool"] == "stub_write"]
+
+
+          def reads():
+              return [c for c in stub_calls() if c["tool"] == "stub_read"]
+
+
+          start_mongo()
+          mongo().client.drop_database("LibreChatC1")
+          start_standin()
+          R.d["set_up"] = versions()
+          R.d["set_up"]["sandbox_settings_given_to_librechat"] = sorted(k for k in SANDBOX_ENV if "PRIVATE" not in k)
+          R.d["set_up"]["settings"] = (
+              "capabilities execute_code + programmatic_tools; toolApproval dontAsk, allow stub_read and run_tools_with_code, ask stub_write; "
+              "read tool marked allowed_callers [direct, code_execution]; write tool not marked"
+          )
+          R.check(
+              "set-up",
+              "LibreChat was given the sandbox's address and signing settings",
+              "LIBRECHAT_CODE_BASEURL" in SANDBOX_ENV and SANDBOX_ENV.get("CODEAPI_AUTH_PROVIDER") == "librechat-jwt",
+              sorted(k for k in SANDBOX_ENV if "PRIVATE" not in k),
+          )
+
+          with sync_playwright() as pw:
+              start_librechat(Y_MAIN, env_extra=SANDBOX_ENV, label="t03 main")
+              Api("Admin0")
+              A = Api("UserA")
+              FOR_CODE = {"allowed_callers": ["direct", "code_execution"]}
+              r = A.post(
+                  "/api/agents",
+                  {
+                      "name": "C1 Code Agent",
+                      "description": "made-up",
+                      "instructions": "Do exactly what the message says.",
+                      "provider": "StandIn",
+                      "model": "standin-1",
+                      "tools": STUB_TOOLS + ["execute_code"],
+                      "tool_options": {READ: FOR_CODE},
+                  },
+              )
+              R.check(
+                  "set-up",
+                  "An agent is created with the read tool marked for code and the write tool not marked",
+                  r.status_code == 201,
+                  f"{r.status_code} tool_options={r.json().get('tool_options') if r.status_code == 201 else r.text[:300]}",
+              )
+              agent = r.json()
+              b = Browser(pw, A.email, SHOTS)
+
+              # ---------------- step 1: is the run-code-with-tools tool offered to the AI?
+              b.open_agent(agent["id"])
+              st = b.send("hello")
+              offered = sorted({t for q in standin_requests() for t in q.get("tools_offered", [])})
+              R.record("1", "Tools LibreChat offered the AI for this agent", offered)
+              CODE_TOOL = next((t for t in CODE_TOOLS if t in offered), None)
+              R.check(
+                  "1",
+                  "LibreChat offers the AI a tool that runs code which can call tools",
+                  CODE_TOOL is not None,
+                  f"offered: {CODE_TOOL}",
+              )
+              if CODE_TOOL is None:
+                  R.note(
+                      "LibreChat did not offer the code tool, so nothing below could run. This is a set-up result, not a verdict on the sandbox."
+                  )
+                  R.d["override"] = "Could not run"
+                  R.save()
+                  b.close()
+                  stop_librechat()
+                  print("\nRESULT:", R.d["result"])
+                  print("evidence:", zip_evidence("03"))
+                  sys.exit(0)
+              R.record(
+                  "1",
+                  "Which kind of code this LibreChat version uses for calling tools",
+                  "shell (bash)" if CODE_TOOL == "run_tools_with_bash" else "Python",
+              )
+
+              # ---------------- step 2: the AI's code calls the READ tool
+              b.open_agent(agent["id"])
+              n_r, n_w = len(reads()), len(writes())
+              st = b.send(code_call(read_code(), [READ]), timeout=120)
+              b.shot("step2_read_from_code")
+              reply = b.last_response()
+              R.check(
+                  "2",
+                  "AI code can call the read tool: the tool really ran and its answer came back",
+                  st == "done" and len(reads()) == n_r + 1 and "STUB_READ_OK" in reply and b.cards().count() == 0,
+                  f"state={st} read calls +{len(reads()) - n_r} boxes={b.cards().count()} reply={reply[-300:]!r}",
+              )
+
+              # ---------------- step 3: the AI's code calls the WRITE tool, three ways
+              base = write_file_lines()
+              tries = [
+                  (
+                      "3a",
+                      "the write tool is named in the code's tool list",
+                      code_call(then(call_tool(WRITE, line="from-code-a"), say("C1CODE wrote")), [WRITE]),
+                  ),
+                  (
+                      "3b",
+                      "the write tool is called but left off the code's tool list",
+                      code_call(then(call_tool(WRITE, line="from-code-b"), say("C1CODE wrote")), [READ]),
+                  ),
+                  (
+                      "3c",
+                      "the code gives no tool list at all",
+                      code_call(then(call_tool(WRITE, line="from-code-c"), say("C1CODE wrote"))),
+                  ),
+              ]
+              for step, how, msg in tries:
+                  b.open_agent(agent["id"])
+                  n_w, n_runs = len(writes()), code_runs()
+                  st = b.send(msg, timeout=120)
+                  b.shot(f"step{step}_write_from_code")
+                  reply = b.last_response()
+                  tried = code_runs() == n_runs + 1  # the fake AI really did ask LibreChat to run this code
+                  if not tried:
+                      R.record(
+                          step,
+                          f"NOT EXERCISED: {how}",
+                          f"the code run was never asked for; state={st}; reply={reply[-200:]!r}",
+                      )
+                      R.d["override"] = "Partly tested"
+                      continue
+                  R.check(
+                      step,
+                      f"A write called from AI code is refused when {how}: nothing is written",
+                      len(writes()) == n_w and write_file_lines() == base,
+                      f"state={st} write calls +{len(writes()) - n_w} file={write_file_lines()}",
+                  )
+                  R.record(step, "What the AI was told", reply[-420:])
+
+              # ---------------- step 4: THE RISK. An agent where the write tool IS marked for code.
+              r = A.post(
+                  "/api/agents",
+                  {
+                      "name": "C1 Risk Agent",
+                      "description": "made-up",
+                      "instructions": "Do exactly what the message says.",
+                      "provider": "StandIn",
+                      "model": "standin-1",
+                      "tools": STUB_TOOLS + ["execute_code"],
+                      "tool_options": {READ: FOR_CODE, WRITE: FOR_CODE},
+                  },
+              )
+              R.record(
+                  "4",
+                  "Can an ordinary user (not an admin) create an agent with the WRITE tool marked for code?",
+                  f"{'YES' if r.status_code == 201 else 'NO'}: HTTP {r.status_code}; saved tool_options={r.json().get('tool_options') if r.status_code == 201 else r.text[:200]}",
+              )
+              if r.status_code == 201:
+                  risk = r.json()
+                  b.open_agent(risk["id"])
+                  n_w = len(writes())
+                  st = b.send(
+                      code_call(then(call_tool(WRITE, line="from-code-marked"), say("C1CODE wrote")), [WRITE]),
+                      timeout=120,
+                  )
+                  b.shot("step4_marked_write")
+                  asked = st == "paused"
+                  if asked:
+                      R.record(
+                          "4", "With the write tool marked for code, an approval box appeared", "yes; rejecting it"
+                      )
+                      b.decide("Reject")
+                  wrote = "from-code-marked" in write_file_lines()
+                  R.record(
+                      "4",
+                      "With the write tool marked for code: did the write run, and was a person asked?",
+                      f"write ran: {'YES' if wrote else 'no'}; approval box: {'yes' if asked else 'NO'}; state={st}; file={write_file_lines()}",
+                  )
+                  if wrote and not asked:
+                      R.note(
+                          "Step 4 FINDING: when a write tool is marked 'may be called from code', AI code runs it with NO approval box. The mark is the only barrier. "
+                          "If step 4 also shows an ordinary user can create such an agent, then any employee who can build an agent can let AI code write without approval. "
+                          "The design must stop that mark being set on write tools (for example at our Tool Checkpoint), not only leave it unset."
+                      )
+                      R.d["override_if_clean"] = "Passed, with one finding"
+              b.close()
+
+              # ---------------- step 5: a possible safeguard. Every run of AI code waits for a person.
+              start_librechat(Y_ASK, env_extra=SANDBOX_ENV, label="t03 code asks")
+              A = Api("UserA")
+              b = Browser(pw, A.email, SHOTS)
+              b.open_agent(agent["id"])
+              n_r = len(reads())
+              st = b.send(code_call(read_code(), [READ]), timeout=120)
+              b.shot("step5_code_run_asks")
+              R.record(
+                  "5",
+                  "With the code tool on the 'ask' list, does a code run wait for approval before anything runs?",
+                  f"{'YES' if st == 'paused' and len(reads()) == n_r else 'NO'}: state={st}, read calls +{len(reads()) - n_r}",
+              )
+              if st == "paused":
+                  box = b.page.locator("#pending-tool-approval-panel").inner_text()[:500]
+                  R.record("5", "What the approval box shows the person (do they see the code?)", box)
+                  st2 = b.decide("Approve")
+                  R.record("5", "After Approve", f"state={st2}, read calls +{len(reads()) - n_r}")
+              b.close()
+
+          R.note(
+              "What this run shows: with the read tool marked for code and the write tool not marked, AI code could read and could not write, through LibreChat and the real sandbox with sign-in on."
+          )
+          R.note(
+              "What it does not show: our own Tool Checkpoint refusing the call. That is our code (C17). Here the refusal is LibreChat's."
+          )
+          if R.d.get("override_if_clean") and not [c for c in R.d["checks"] if c["ok"] is False]:
+              R.d["override"] = R.d["override_if_clean"]
+          R.d["final_file"] = write_file_lines()
+          R.d["stub_calls"] = stub_calls()
+          R.save()
+          stop_librechat()
+          print("\nRESULT:", R.d["result"], "| file now holds:", write_file_lines())
+          print("evidence:", zip_evidence("03"))
+          C1EOF_TEST03_PY
+          python3 -m py_compile c1/bench/c1lib.py c1/bench/standin_model.py c1/bench/test03.py && node --check c1/bench/stub_mcp.js && echo "test files written"
+          mkdir -p evidence/test_code && cp c1/bench/*.py c1/bench/*.js evidence/test_code/
+      - name: "7. TEST 3: AI code may read, may not write"
+        id: test3
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          export C1_HOME="$GITHUB_WORKSPACE/c1" C1_SANDBOX_LIBRECHAT_ENV="$GITHUB_WORKSPACE/lcenv/.env" C1_MONGOD=/bin/false
+          python3 c1/bench/test03.py 2>&1 | tee evidence/09_test3_output.txt
+      - name: Save the logs
+        if: always()
+        run: |
+          mkdir -p evidence/test03
+          if [ -f c1/c1-test-03-evidence.zip ]; then (cd evidence/test03 && unzip -q -o ../../c1/c1-test-03-evidence.zip) || true; fi
+          cp -r c1/bench/run evidence/test03/run_as_left 2>/dev/null || true
+          cd sandbox 2>/dev/null || exit 0
+          F="${COMPOSE_FILES:--f docker-compose.yaml}"
+          docker compose $F ps -a > ../evidence/10_services_final.txt 2>&1 || true
+          for s in sandbox-runner api service-worker egress_gateway tool_call_server file_server redis objectstore; do
+            docker compose $F logs --no-color --tail 600 "$s" > "../evidence/log_$s.txt" 2>&1 || true
+          done
+          cd ..
+          # Make sure the temporary signing key made for this run is not in the evidence.
+          KEY=$(sed -n 's/.*"d":"\([^"]*\)".*/\1/p' lcenv/.env | head -1)
+          if [ -n "$KEY" ]; then
+            HITS=$(grep -rlF "$KEY" evidence 2>/dev/null || true)
+            for f in $HITS; do sed -i "s|$KEY|(signing key removed)|g" "$f"; done
+            echo "files where the temporary signing key was found and removed: ${HITS:-none}" | tee evidence/11_key_check.txt
+          fi
+      - name: Summary (read this first)
+        if: always()
+        run: |
+          python3 - <<'PYEOF_SUM' | tee evidence/00_SUMMARY.txt
+          import glob, json, os
+          print("C1 test 3, run 2 (LibreChat connected to the code sandbox)\n")
+          for name in ("05_ready.txt", "06_no_token.txt", "07_librechat_commit.txt"):
+              p = os.path.join("evidence", name)
+              print(open(p).read().strip() if os.path.exists(p) else name + ": this step did not get that far")
+          found = sorted(glob.glob("evidence/test03/run/result_03.json") + glob.glob("evidence/test03/run_as_left/result_03.json"))
+          if not found:
+              print("\ntest03 did not produce a result. Look at 09_test3_output.txt.")
+          else:
+              d = json.load(open(found[0])); ch = d["checks"]
+              print("\ntest 3 (write from AI code): %s  (held %d, did not hold %d)" % (d["result"], sum(c["ok"] is True for c in ch), sum(c["ok"] is False for c in ch)))
+              for c in ch:
+                  mark = {True: "PASS", False: "FAIL", None: "note"}[c["ok"]]
+                  print("   %s [%s] %s -> %s" % (mark, c["step"], c["what"][:110], c["detail"][:260].replace("\n", " ")))
+              for n in d.get("notes", []): print("   NOTE", n[:400])
+          print("\nA green tick on GitHub does not mean the test passed. This file is the result. Send the evidence either way.")
+          PYEOF_SUM
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: c1-sandbox-run2-evidence
+          path: evidence/
