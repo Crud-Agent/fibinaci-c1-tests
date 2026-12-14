@@ -1,5 +1,4 @@
 # Fibinaci C1 test 3, last part: a write tool called from AI code is refused. RUN 2 OF 2.
-# Written 14 Dec 2026. Throwaway test code, not product code.
 #
 # WHAT THIS RUN DOES, IN ORDER
 #   A. Starts the code sandbox on KVM with real sign-in ON (local mode off), on Valkey and the storage
@@ -14,12 +13,10 @@
 #        step 5  a possible safeguard: every run of AI code waits for a person's approval
 #
 # HOW TO USE
-#   1. In your GitHub repository, open .github/workflows, click "Add file" > "Upload files", add this file. Commit.
+#   1. In the GitHub repository, open .github/workflows, click "Add file" > "Upload files", add this file. Commit.
 #   2. Actions tab > "Fibinaci C1 test 3 - LibreChat with the code sandbox (run 2)" > Run workflow (once).
 #   3. When it ends, green or red, open the run, scroll to Artifacts, download "c1-sandbox-run2-evidence".
 #
-# STATUS: NOT RUN YET. The test file (test03.py) was tried with real LibreChat v0.8.9 against a stand-in
-# for the sandbox. LibreChat talking to the real sandbox on KVM could not be tried without a KVM machine.
 name: Fibinaci C1 test 3 - LibreChat with the code sandbox (run 2)
 on:
   workflow_dispatch:
