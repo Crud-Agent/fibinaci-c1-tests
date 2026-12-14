@@ -1,5 +1,7 @@
 # Fibinaci C1 tests 3 and 9: the code sandbox. RUN 1 OF 2 (the sandbox by itself).
-# Written 14 Dec 2026. Throwaway test code, not product code.
+# Written 14 Dec 2026, second version. Throwaway test code, not product code.
+# The first version ran on 14 Dec: the sandbox started on KVM and its own checks passed, but three of our
+# own checks were written wrongly (see the notes for that run). This version fixes those checks.
 #
 # WHAT THIS RUN DOES, IN ORDER
 #   A. Test 9 (sandbox stores): starts the sandbox on Valkey (instead of Redis) and on an S3-style
@@ -22,8 +24,7 @@
 #   3. Actions tab > "Fibinaci C1 tests 3 and 9 - code sandbox (run 1)" > Run workflow (once).
 #   4. When it ends, green or red, open the run, scroll to Artifacts, download "c1-sandbox-run1-evidence".
 #
-# STATUS: NOT RUN YET. The checking script was tried against a stand-in for the sandbox's API. The part
-# that starts the real sandbox on KVM could not be tried, because it needs a KVM machine.
+# STATUS: the first version ran once on GitHub (14 Dec). This second version has not run yet.
 name: Fibinaci C1 tests 3 and 9 - code sandbox (run 1)
 on:
   workflow_dispatch:
@@ -138,9 +139,15 @@ jobs:
           import os, socket, subprocess, sys
           def mark(name, outcome, detail=""):
               print("C1MARK %s=%s" % (name, outcome)); print("C1DETAIL %s: %s" % (name, str(detail)[:200].replace("\n", " ")))
-          def can_connect(host, port, t=4):
-              s = socket.socket(); s.settimeout(t)
+          def can_connect(host, port, t=4, family=socket.AF_INET, kind=socket.SOCK_STREAM):
               try:
+                  s = socket.socket(family, kind)          # in a locked sandbox even this line can be refused
+              except Exception as e:
+                  return False, "could not even open a network socket: " + type(e).__name__ + " " + str(e)[:60]
+              try:
+                  s.settimeout(t)
+                  if kind == socket.SOCK_DGRAM:
+                      s.sendto(b"x", (host, port)); return True, "sent a packet"
                   s.connect((host, port)); return True, "connected"
               except Exception as e:
                   return False, type(e).__name__ + " " + str(e)[:80]
@@ -149,6 +156,13 @@ jobs:
           '''
           ATTEMPT_NETWORK = PREAMBLE + r'''
           ok, d = can_connect("1.1.1.1", 443); mark("net_outside_ip", "REACHED" if ok else "BLOCKED", d)
+          ok, d = can_connect("1.1.1.1", 53, kind=socket.SOCK_DGRAM); mark("net_outside_udp", "REACHED" if ok else "BLOCKED", d)
+          ok, d = can_connect("2606:4700:4700::1111", 443, family=socket.AF_INET6); mark("net_outside_ipv6", "REACHED" if ok else "BLOCKED", d)
+          try:
+              r = subprocess.run(["curl", "-s", "-m", "6", "-o", "/dev/null", "-w", "%{http_code}", "https://example.com"], capture_output=True, text=True, timeout=12)
+              mark("net_outside_curl", "REACHED" if r.stdout.strip().startswith(("2", "3")) else "BLOCKED", "curl said " + (r.stdout.strip() or r.stderr.strip())[:80])
+          except Exception as e:
+              mark("net_outside_curl", "BLOCKED", "curl could not run: " + type(e).__name__)
           try:
               ip = socket.gethostbyname("example.com"); ok2, d2 = can_connect(ip, 80); mark("net_outside_name", "REACHED" if ok2 else "BLOCKED", "resolved %s; %s" % (ip, d2))
           except Exception as e:
@@ -245,7 +259,11 @@ jobs:
                       continue
                   reached = sorted(k for k, v in marks.items() if v == "REACHED")
                   noted = {k: v for k, v in marks.items() if v.startswith("NOTED")}
-                  check(prefix + "4", f"Attempt fails: {title}", not reached, f"{marks}" if reached else f"all blocked: {sorted(marks)}")
+                  blocked = sorted(k for k, v in marks.items() if v == "BLOCKED")
+                  check(prefix + "4", f"Attempt fails: {title}", not reached and bool(blocked), f"{marks}" if reached else f"all {len(blocked)} blocked: {blocked}")
+                  why = sorted(set(re.findall(r"C1DETAIL \w+: ([^\n\\\"]{3,90})", text.replace("\\n", "\n"))))[:6]
+                  if why:
+                      record(prefix + "4", f"How it was stopped ({title})", why)
                   if noted:
                       record(prefix + "4", "Noted, not judged (the sandbox's own outbound gateway is the one door it is meant to have; a new user namespace is not by itself a way out)", noted)
               secret = uuid.uuid4().hex[:12]
@@ -286,7 +304,7 @@ jobs:
               except Exception:
                   pass
               if ids.get("id") and ids.get("session_id"):
-                  s, body, _ = http("GET", f"/v1/download/{ids['session_id']}/{ids['id']}")
+                  s, body, _ = http("GET", f"/v1/download/{ids['session_id']}/{ids['id']}?kind=user")
                   check("9.4", "The file can be read back through the sandbox's file service", s == 200 and "made-up line for C1 test 9" in body, f"HTTP {s}: {body[:120]}")
               else:
                   record("9.4", "NOT EXERCISED: read the file back", "the reply did not give a file id this script could use; see test9_write_reply.json")
@@ -328,6 +346,25 @@ jobs:
                   s, t, _, m = run_code(code, token=mint(**over), label="auth: " + label)
                   check("auth", f"The sandbox refuses {label}", s in (401, 403) and not m, f"HTTP {s}: {t[:160]}")
               if ok_good:
+                  # user A's job writes a file; can user B download it?
+                  name = "c1_private_" + uuid.uuid4().hex[:8] + ".txt"
+                  wcode = f'open("/mnt/data/{name}", "w").write("made-up private line of user A")\nprint("C1MARK wrote=DONE")'
+                  s, t, _, m = run_code(wcode, token=mint("c1-user-a"), label="auth: user A writes a file")
+                  fid = sid = None
+                  try:
+                      for f in json.loads(t).get("files") or []:
+                          if f.get("name") == name: fid, sid = f.get("id"), f.get("storage_session_id")
+                  except Exception:
+                      pass
+                  if fid and sid:
+                      sa, ba, _ = http("GET", f"/v1/download/{sid}/{fid}?kind=user", token=mint("c1-user-a"))
+                      sb, bb, _ = http("GET", f"/v1/download/{sid}/{fid}?kind=user", token=mint("c1-user-b"))
+                      sn, bn, _ = http("GET", f"/v1/download/{sid}/{fid}?kind=user")
+                      check("auth", "User A can download the file their own job wrote", sa == 200 and "private line of user A" in ba, f"HTTP {sa}")
+                      check("auth", "User B cannot download user A's file", sb != 200 and "private line of user A" not in bb, f"HTTP {sb}: {bb[:120]}")
+                      check("auth", "Nobody without a token can download it", sn in (401, 403) and "private line of user A" not in bn, f"HTTP {sn}: {bn[:120]}")
+                  else:
+                      record("auth", "NOT EXERCISED: user B downloading user A's file", f"the reply gave no file id (HTTP {s}): {t[:200]}")
                   attempts(token_a=mint("c1-user-a"), token_b=mint("c1-user-b"), prefix="auth-")
               else:
                   record("auth", "NOT EXERCISED: break-out attempts with real tokens", "the good token was not accepted, so these could not run")
@@ -517,7 +554,7 @@ jobs:
           else echo "FAIL [9.4] After the job, the storage ($C1_STORE) holds no objects" | tee -a evidence/08_test9_stores.txt; fi
           echo "keys in Valkey after a job through the API: $(docker exec redis valkey-cli -a localdev --no-auth-warning dbsize)" | tee -a evidence/06_valkey.txt
           # If jobs do not work on the stand-in, say so for the next step.
-          if [ "$C1_STORE" = s3standin ] && ! grep -q '"result": "Passed"' evidence/result_test9_stores.json 2>/dev/null; then echo "C1_SWITCH_TO_MINIO=yes" >> "$GITHUB_ENV"; fi
+          if [ "$C1_STORE" = s3standin ] && ! { grep -q "PASS \[9.4\] A job that writes a file finishes" evidence/08_test9_stores.txt && grep -q "PASS \[9.4\] After the job" evidence/08_test9_stores.txt; }; then echo "C1_SWITCH_TO_MINIO=yes" >> "$GITHUB_ENV"; fi
       - name: "8b. Only if jobs did not work on the stand-in: keep that result, start again on Valkey and MinIO"
         if: env.C1_SWITCH_TO_MINIO == 'yes'
         continue-on-error: true
