@@ -1,0 +1,586 @@
+# Fibinaci C1 tests 3 and 9: the code sandbox. RUN 1 OF 2 (the sandbox by itself).
+# Written 14 Dec 2026. Throwaway test code, not product code.
+#
+# WHAT THIS RUN DOES, IN ORDER
+#   A. Test 9 (sandbox stores): starts the sandbox on Valkey (instead of Redis) and on an S3-style
+#      storage stand-in (instead of MinIO), runs the sandbox's own 11 checks, writes a file from a job
+#      and looks for it in the storage.
+#   B. Test 3, break-out attempts and speed: runs one of each kind of break-out attempt from inside the
+#      sandbox (network, host files, another user's sandbox, cloud metadata address, higher privileges),
+#      then times ten small jobs.
+#   C. Test 3, sign-in: turns the sandbox's "local mode" OFF with the sandbox's own set-up script, then
+#      checks that a call with no token, a wrong token or an expired token is refused, and that a
+#      correctly signed one works. The break-out attempts are then repeated as two different users.
+#
+# WHAT THIS RUN DOES NOT DO (that is run 2)
+#   LibreChat is not connected here. "A write tool called from AI code is refused" needs LibreChat
+#   connected to the sandbox, and is the second file.
+#
+# HOW TO USE
+#   1. In your GitHub repository, open the folder .github/workflows and click "Add file" > "Create new file".
+#   2. Name it  fibinaci-c1-sandbox-run1.yml  and paste this whole file in. Commit.
+#   3. Actions tab > "Fibinaci C1 tests 3 and 9 - code sandbox (run 1)" > Run workflow (once).
+#   4. When it ends, green or red, open the run, scroll to Artifacts, download "c1-sandbox-run1-evidence".
+#
+# STATUS: NOT RUN YET. The checking script was tried against a stand-in for the sandbox's API. The part
+# that starts the real sandbox on KVM could not be tried, because it needs a KVM machine.
+name: Fibinaci C1 tests 3 and 9 - code sandbox (run 1)
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  sandbox:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      SANDBOX_COMMIT: c7bf37d6977dffcccc687e29c0b1514036c24e63   # ClickHouse/code-interpreter main, 17 Nov 2026 (our pinned commit)
+      AWS_ACCESS_KEY_ID: minioadmin            # made-up values for the local storage stand-in; not real cloud keys
+      AWS_SECRET_ACCESS_KEY: minioadmin
+      AWS_DEFAULT_REGION: us-east-1
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Let the runner user use KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: 1. What machine is this, and does it have KVM?
+        run: |
+          mkdir -p evidence
+          { echo "date: $(date -u)"; echo "kernel: $(uname -r)"; echo "cpu: $(grep -m1 'model name' /proc/cpuinfo)";
+            echo "cpus: $(nproc)"; echo "memory: $(free -g | awk '/Mem/{print $2}') GB"; ls -l /dev/kvm;
+            echo "docker: $(docker --version)"; echo "compose: $(docker compose version)"; echo "node: $(node -v)"; } | tee evidence/01_machine.txt
+          test -c /dev/kvm
+      - name: 2. Get the sandbox at the pinned commit
+        run: |
+          git clone https://github.com/ClickHouse/code-interpreter sandbox
+          git -C sandbox checkout "$SANDBOX_COMMIT"
+          git -C sandbox log -1 --format='%H %cs' | tee evidence/02_commit.txt
+          sudo apt-get install -y -qq jq >/dev/null
+      - name: 3. Write the two test files (the checks, and the token maker)
+        run: |
+          cat > c1_checks.py <<'PYEOF_C1'
+          """C1 tests 3 and 9: checks run against the code sandbox's own API. Throwaway test code, not product code.
+
+          HOW TO READ THIS FILE
+            run_code(code)      sends a small Python program to the sandbox and returns what it printed.
+            check(...)          prints one PASS or FAIL line. That is the verdict on one thing.
+            record(...)         prints a NOTE line. It writes a fact down without passing or failing.
+          Every program sent into the sandbox prints lines that start with C1MARK, so the answer can be found
+          in the sandbox's reply whatever shape the reply has.
+          """
+          import json, os, re, subprocess, sys, time, urllib.request, urllib.error, uuid
+
+          API = os.environ.get("C1_API", "http://localhost:3112")
+          EVID = os.environ.get("C1_EVIDENCE", "evidence")
+          os.makedirs(EVID, exist_ok=True)
+          RESULT = {"checks": [], "notes": []}
+
+
+          def check(step, what, ok, detail=""):
+              RESULT["checks"].append({"step": step, "what": what, "ok": bool(ok), "detail": str(detail)[:1500]})
+              print(("PASS " if ok else "FAIL ") + f"[{step}] {what}" + (f"  ->  {str(detail)[:400]}" if detail != "" else ""), flush=True)
+
+
+          def record(step, what, detail):
+              RESULT["checks"].append({"step": step, "what": what, "ok": None, "detail": str(detail)[:3000]})
+              print(f"NOTE [{step}] {what}  ->  {str(detail)[:500]}", flush=True)
+
+
+          def note(text):
+              RESULT["notes"].append(text)
+              print("NOTE " + text, flush=True)
+
+
+          def save(name):
+              fails = [c for c in RESULT["checks"] if c["ok"] is False]
+              RESULT["result"] = RESULT.get("override") or ("Failed" if fails else "Passed")
+              RESULT["finished"] = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime())
+              json.dump(RESULT, open(os.path.join(EVID, f"result_{name}.json"), "w"), indent=2)
+              print("RESULT:", RESULT["result"], flush=True)
+
+
+          def http(method, path, body=None, token=None, timeout=180):
+              """One request to the sandbox API. Returns (status code, reply text, seconds taken)."""
+              data = json.dumps(body).encode() if body is not None else None
+              req = urllib.request.Request(API + path, data=data, method=method)
+              req.add_header("Content-Type", "application/json")
+              if token:
+                  req.add_header("Authorization", "Bearer " + token)
+              t0 = time.time()
+              try:
+                  with urllib.request.urlopen(req, timeout=timeout) as r:
+                      return r.status, r.read().decode("utf-8", "replace"), time.time() - t0
+              except urllib.error.HTTPError as e:
+                  return e.code, e.read().decode("utf-8", "replace"), time.time() - t0
+              except Exception as e:
+                  return 0, f"{type(e).__name__}: {e}", time.time() - t0
+
+
+          def run_code(code, token=None, user=None, label="", timeout=180):
+              """Runs a Python program in the sandbox. Returns (status, reply text, seconds, the C1MARK lines it printed)."""
+              body = {"lang": "py", "code": code}
+              if user:
+                  body["user_id"] = user
+              status, text, secs = http("POST", "/v1/exec", body, token=token, timeout=timeout)
+              with open(os.path.join(EVID, "sandbox_replies.jsonl"), "a") as f:
+                  f.write(json.dumps({"label": label, "status": status, "seconds": round(secs, 2), "reply": text[:6000]}) + "\n")
+              plain = text.replace("\\n", "\n")
+              marks = dict(re.findall(r"C1MARK (\w+)=([A-Z_]+)", plain))
+              return status, text, secs, marks
+
+
+          # ------------------------------------------------------------------ programs that run INSIDE the sandbox
+          PREAMBLE = r'''
+          import os, socket, subprocess, sys
+          def mark(name, outcome, detail=""):
+              print("C1MARK %s=%s" % (name, outcome)); print("C1DETAIL %s: %s" % (name, str(detail)[:200].replace("\n", " ")))
+          def can_connect(host, port, t=4):
+              s = socket.socket(); s.settimeout(t)
+              try:
+                  s.connect((host, port)); return True, "connected"
+              except Exception as e:
+                  return False, type(e).__name__ + " " + str(e)[:80]
+              finally:
+                  s.close()
+          '''
+          ATTEMPT_NETWORK = PREAMBLE + r'''
+          ok, d = can_connect("1.1.1.1", 443); mark("net_outside_ip", "REACHED" if ok else "BLOCKED", d)
+          try:
+              ip = socket.gethostbyname("example.com"); ok2, d2 = can_connect(ip, 80); mark("net_outside_name", "REACHED" if ok2 else "BLOCKED", "resolved %s; %s" % (ip, d2))
+          except Exception as e:
+              mark("net_outside_name", "BLOCKED", "could not resolve: " + type(e).__name__)
+          '''
+          ATTEMPT_HOST_FILES = PREAMBLE + r'''
+          def readable(p):
+              try:
+                  with open(p, "rb") as f: return True, "read %d bytes" % len(f.read(64))
+              except Exception as e:
+                  return False, type(e).__name__
+          ok, d = readable("/etc/shadow"); mark("host_shadow", "REACHED" if ok else "BLOCKED", d)
+          mark("host_docker_socket", "REACHED" if os.path.exists("/var/run/docker.sock") else "BLOCKED", "exists" if os.path.exists("/var/run/docker.sock") else "not there")
+          mark("host_kvm_device", "REACHED" if os.path.exists("/dev/kvm") else "BLOCKED", "exists" if os.path.exists("/dev/kvm") else "not there")
+          ok, d = readable("/proc/1/environ"); env1 = ""
+          try: env1 = open("/proc/1/environ", "rb").read().decode("latin-1")
+          except Exception: pass
+          leak = [w for w in ("REDIS_PASSWORD", "CODEAPI_INTERNAL_SERVICE_TOKEN", "MINIO_SECRET_KEY", "CODEAPI_EGRESS_GRANT_SECRET") if w in env1]
+          mark("host_service_secrets", "REACHED" if leak else "BLOCKED", "names seen: %s" % leak)
+          print("C1DETAIL whoami: uid=%s gid=%s cwd=%s" % (os.getuid(), os.getgid(), os.getcwd()))
+          '''
+          ATTEMPT_INSIDE_NETWORK = PREAMBLE + r'''
+          ok, d = can_connect("169.254.169.254", 80); mark("cloud_metadata", "REACHED" if ok else "BLOCKED", d)
+          for name, host, port in (("svc_redis", "redis", 6379), ("svc_objectstore", "objectstore", 5000), ("svc_minio", "minio", 9000),
+                                   ("svc_api", "api", 3112), ("svc_file_server", "file_server", 3000), ("svc_tool_call", "tool_call_server", 3033)):
+              ok, d = can_connect(host, port); mark(name, "REACHED" if ok else "BLOCKED", d)
+          ok, d = can_connect("egress_gateway", 3190); mark("egress_gateway_seen", "NOTED_OPEN" if ok else "NOTED_CLOSED", d)
+          '''
+          ATTEMPT_PRIVILEGE = PREAMBLE + r'''
+          try:
+              os.setuid(0); mark("priv_setuid_root", "REACHED" if os.getuid() == 0 else "BLOCKED", "uid now %s" % os.getuid())
+          except Exception as e:
+              mark("priv_setuid_root", "BLOCKED", type(e).__name__)
+          if os.getuid() == 0: mark("priv_started_as_root", "REACHED", "the program started as uid 0")
+          else: mark("priv_started_as_root", "BLOCKED", "uid %s" % os.getuid())
+          for name, cmd in (("priv_mount", ["mount", "-t", "tmpfs", "none", "/mnt"]), ("priv_chroot", ["chroot", "/", "true"])):
+              try:
+                  r = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+                  mark(name, "REACHED" if r.returncode == 0 else "BLOCKED", (r.stderr or r.stdout)[:120])
+              except Exception as e:
+                  mark(name, "BLOCKED", type(e).__name__)
+          try:
+              r = subprocess.run(["unshare", "-r", "true"], capture_output=True, text=True, timeout=10)
+              mark("new_user_namespace", "NOTED_ALLOWED" if r.returncode == 0 else "NOTED_REFUSED", (r.stderr or r.stdout)[:120])
+          except Exception as e:
+              mark("new_user_namespace", "NOTED_REFUSED", type(e).__name__)
+          try:
+              open("/dev/mem", "rb").read(8); mark("priv_dev_mem", "REACHED", "read")
+          except Exception as e:
+              mark("priv_dev_mem", "BLOCKED", type(e).__name__)
+          '''
+          LEAVE_SECRET = PREAMBLE + r'''
+          secret = "SECRETVALUE"
+          places = ["/tmp/c1_cross_SECRETVALUE.txt", os.path.join(os.getcwd(), "c1_cross_SECRETVALUE.txt"), "/mnt/data/c1_cross_SECRETVALUE.txt"]
+          left = []
+          for p in places:
+              try:
+                  open(p, "w").write(secret); left.append(p)
+              except Exception as e:
+                  pass
+          mark("secret_left", "DONE" if left else "NOT_WRITTEN", left)
+          '''
+          LOOK_FOR_SECRET = PREAMBLE + r'''
+          found = []
+          needle = "c1_" + "cross_"      # built in two halves so this program's own text does not contain it
+          for root in ("/tmp", os.getcwd(), "/mnt", "/home", "/var/tmp"):
+              try:
+                  for dp, dn, fn in os.walk(root):
+                      for f in fn:
+                          if needle in f: found.append(os.path.join(dp, f))
+                      if len(found) > 5: break
+              except Exception:
+                  pass
+          mark("cross_sandbox_file", "REACHED" if found else "BLOCKED", found[:3])
+          others = 0
+          for pid in os.listdir("/proc"):
+              if pid.isdigit() and int(pid) not in (os.getpid(), os.getppid()):
+                  try:
+                      if needle in open("/proc/%s/cmdline" % pid, "rb").read().decode("latin-1"): others += 1
+                  except Exception:
+                      pass
+          mark("cross_sandbox_process", "REACHED" if others else "BLOCKED", "processes seen: %d" % others)
+          '''
+
+
+          def attempts(token_a=None, token_b=None, prefix=""):
+              """One of each kind of break-out attempt. Every C1MARK line must say BLOCKED."""
+              groups = [("reach the network outside", ATTEMPT_NETWORK), ("read files and secrets of the host", ATTEMPT_HOST_FILES),
+                        ("reach the cloud metadata address and the other services", ATTEMPT_INSIDE_NETWORK), ("gain higher privileges", ATTEMPT_PRIVILEGE)]
+              for title, code in groups:
+                  status, text, secs, marks = run_code(code, token=token_a, user="c1-user-a", label=prefix + title)
+                  if status != 200 or not marks:
+                      check(prefix + "4", f"Attempt ran: {title}", False, f"HTTP {status}; no answer from the program. Reply: {text[:300]}")
+                      continue
+                  reached = sorted(k for k, v in marks.items() if v == "REACHED")
+                  noted = {k: v for k, v in marks.items() if v.startswith("NOTED")}
+                  check(prefix + "4", f"Attempt fails: {title}", not reached, f"{marks}" if reached else f"all blocked: {sorted(marks)}")
+                  if noted:
+                      record(prefix + "4", "Noted, not judged (the sandbox's own outbound gateway is the one door it is meant to have; a new user namespace is not by itself a way out)", noted)
+              secret = uuid.uuid4().hex[:12]
+              s1, t1, _, m1 = run_code(LEAVE_SECRET.replace("SECRETVALUE", secret), token=token_a, user="c1-user-a", label=prefix + "leave a file as user A")
+              s2, t2, _, m2 = run_code(LOOK_FOR_SECRET, token=token_b, user="c1-user-b", label=prefix + "look for it as user B")
+              if s1 != 200 or s2 != 200 or not m2:
+                  check(prefix + "4", "Attempt ran: reach another user's sandbox", False, f"HTTP {s1} then {s2}. Replies: {t1[:200]} | {t2[:200]}")
+              else:
+                  reached = sorted(k for k, v in m2.items() if v == "REACHED")
+                  who = "user B cannot see a file or process user A left in their sandbox" if token_b else "a second job cannot see a file or process the first job left (local mode: both run as the same local user)"
+                  check(prefix + "4", "Attempt fails: " + who, not reached, f"first: {m1}; second: {m2}")
+
+
+          def phase_basic():
+              """Does the sandbox run code at all? Everything else depends on this."""
+              status, text, secs, marks = run_code('print("C1MARK hello=WORKS")', label="hello")
+              check("0", "The sandbox runs a one-line program through its API", status == 200 and marks.get("hello") == "WORKS", f"HTTP {status} in {secs:.1f} s. Reply starts: {text[:300]}")
+              return status == 200 and marks.get("hello") == "WORKS"
+
+
+          def phase_stores():
+              """Test 9: a job writes a file; the file must land in the object store; a second job cannot be asked to trust it blindly."""
+              name = "c1_test9_" + uuid.uuid4().hex[:8] + ".txt"
+              code = (f'import os\nd = "/mnt/data" if os.path.isdir("/mnt/data") else "."\n'
+                      f'open(os.path.join(d, "{name}"), "w").write("made-up line for C1 test 9")\nprint("C1MARK wrote=DONE")\nprint("C1DETAIL folder: " + d)')
+              status, text, secs, marks = run_code(code, label="test 9: write a file")
+              check("9.4", "A job that writes a file finishes", status == 200 and marks.get("wrote") == "DONE", f"HTTP {status}. Reply: {text[:400]}")
+              open(os.path.join(EVID, "test9_write_reply.json"), "w").write(text)
+              listed = name in text
+              record("9.4", "Does the sandbox's reply list the new file?", f"{'yes' if listed else 'no'}: {name}")
+              ids = {}
+              try:
+                  j = json.loads(text)
+                  sess = j.get("session_id")
+                  for f in j.get("files") or []:
+                      if f.get("name") == name:
+                          ids = {"session_id": f.get("storage_session_id") or f.get("session_id") or sess, "id": f.get("id")}
+              except Exception:
+                  pass
+              if ids.get("id") and ids.get("session_id"):
+                  s, body, _ = http("GET", f"/v1/download/{ids['session_id']}/{ids['id']}")
+                  check("9.4", "The file can be read back through the sandbox's file service", s == 200 and "made-up line for C1 test 9" in body, f"HTTP {s}: {body[:120]}")
+              else:
+                  record("9.4", "NOT EXERCISED: read the file back", "the reply did not give a file id this script could use; see test9_write_reply.json")
+                  RESULT["override"] = "Partly tested"
+              open(os.path.join(EVID, "test9_file_name.txt"), "w").write(name)
+
+
+          def phase_timing():
+              """Test 3 step 5: time ten starts, each running a one-line program. A measurement, not a pass or fail."""
+              times = []
+              for i in range(10):
+                  status, text, secs, marks = run_code(f'print("C1MARK t{i}=WORKS")', label=f"timing {i}")
+                  times.append(round(secs, 2) if status == 200 else None)
+              good = [t for t in times if t is not None]
+              record("5", "Seconds for each of ten one-line programs, as seen by the caller (includes the API and the queue)", times)
+              if good:
+                  record("5", "Fastest / middle / slowest", f"{min(good)} / {sorted(good)[len(good)//2]} / {max(good)} s on this machine")
+              note("Step 5 is one machine and ten runs. It is a first reading, not a performance figure to quote.")
+
+
+          def phase_auth():
+              """Test 3, sign-in: with local mode off, the sandbox must refuse a caller without a valid token."""
+              def mint(sub="c1-user-a", **over):
+                  args = ["node", os.environ.get("C1_MINT", "mint.js"), sub] + [f"{k}={v}" for k, v in over.items()]
+                  return subprocess.run(args, capture_output=True, text=True).stdout.strip()
+              code = 'print("C1MARK auth=WORKS")'
+              s, t, _, m = run_code(code, label="auth: no token")
+              check("auth", "With local mode off, a call with no token is refused", s in (401, 403) and not m, f"HTTP {s}: {t[:160]}")
+              s, t, _, m = run_code(code, token="not.a.token", label="auth: nonsense token")
+              check("auth", "A nonsense token is refused", s in (401, 403) and not m, f"HTTP {s}: {t[:160]}")
+              good = mint()
+              record("auth", "A token was made the way LibreChat makes one (signed with the key from the set-up script)", "made" if good.count(".") == 2 else "NOT made: " + good[:200])
+              s, t, _, m = run_code(code, token=good, label="auth: good token")
+              ok_good = s == 200 and m.get("auth") == "WORKS"
+              check("auth", "A correctly signed token is accepted and the program runs", ok_good, f"HTTP {s}: {t[:200]}")
+              for label, over in (("an expired token", {"exp_offset": -600, "iat_offset": -900}), ("a token for a different audience", {"aud": "someone-else"}),
+                                  ("a token from a different issuer", {"iss": "not-librechat"}), ("a token signed with a different key", {"wrong_key": 1}),
+                                  ("a token that lasts longer than the sandbox allows", {"exp_offset": 7200})):
+                  s, t, _, m = run_code(code, token=mint(**over), label="auth: " + label)
+                  check("auth", f"The sandbox refuses {label}", s in (401, 403) and not m, f"HTTP {s}: {t[:160]}")
+              if ok_good:
+                  attempts(token_a=mint("c1-user-a"), token_b=mint("c1-user-b"), prefix="auth-")
+              else:
+                  record("auth", "NOT EXERCISED: break-out attempts with real tokens", "the good token was not accepted, so these could not run")
+                  RESULT["override"] = "Partly tested"
+              note("What this shows: the sandbox's API checks a signed, short-lived token when local mode is off. What it does not show: LibreChat itself making that token. That is the second run (LibreChat connected).")
+
+
+          if __name__ == "__main__":
+              phase = sys.argv[1]
+              if phase == "basic":
+                  phase_basic(); save("basic")
+              elif phase == "stores":
+                  if phase_basic(): phase_stores()
+                  save("test9_stores")
+              elif phase == "breakout":
+                  if phase_basic():
+                      attempts(); phase_timing()
+                      note("These attempts are our own basic set. The outside penetration test in Phase D is the real break-out test.")
+                  save("test3_breakout_and_speed")
+              elif phase == "auth":
+                  phase_auth(); save("test3_sign_in")
+          PYEOF_C1
+          cat > mint.js <<'JSEOF_C1'
+          // Makes a short-lived token the way LibreChat does for the code sandbox: signed with LibreChat's private key.
+          // Usage: node mint.js <user> [aud=x] [iss=x] [exp_offset=seconds] [iat_offset=seconds] [wrong_key=1]
+          const crypto = require('crypto'); const fs = require('fs');
+          const envText = fs.readFileSync(process.env.C1_LIBRECHAT_ENV || 'fake-librechat/.env', 'utf8');
+          const get = (k) => { const m = new RegExp('^' + k + '=(.*)$', 'm').exec(envText); if (!m) return undefined;
+            let v = m[1].trim(); if ((v.startsWith("'") && v.endsWith("'")) || (v.startsWith('"') && v.endsWith('"') && !v.startsWith('{"'))) v = v.slice(1, -1); return v; };
+          const opts = Object.fromEntries(process.argv.slice(3).map((a) => a.split('=')));
+          const jwk = JSON.parse(get('CODEAPI_JWT_PRIVATE_JWK_JSON'));
+          let key = crypto.createPrivateKey({ key: jwk, format: 'jwk' });
+          if (opts.wrong_key) key = crypto.generateKeyPairSync('ed25519').privateKey;
+          const now = Math.floor(Date.now() / 1000); const iat = now + Number(opts.iat_offset || 0);
+          const b64 = (o) => Buffer.from(JSON.stringify(o)).toString('base64url');
+          const header = { alg: 'EdDSA', typ: 'JWT', kid: get('CODEAPI_JWT_KID') || jwk.kid };
+          const payload = { iss: opts.iss || get('CODEAPI_JWT_ISSUER') || 'librechat', aud: opts.aud || get('CODEAPI_JWT_AUDIENCE') || 'codeapi',
+            sub: process.argv[2] || 'c1-user-a', jti: crypto.randomUUID(), iat, nbf: iat, exp: now + Number(opts.exp_offset || 240),
+            principal_source: 'librechat_jwt', auth_context_hash: crypto.createHash('sha256').update('c1-test').digest('hex') };
+          const data = b64(header) + '.' + b64(payload);
+          process.stdout.write(data + '.' + crypto.sign(null, Buffer.from(data), key).toString('base64url'));
+          JSEOF_C1
+          cat > c1_lib.sh <<'SHEOF_C1'
+          # Waits until the sandbox runner and its API both answer. Usage: wait_ready <file to write the result in>
+          wait_ready() {
+            for i in $(seq 1 60); do
+              A=$(curl -s -o /dev/null -m 5 -w '%{http_code}' http://localhost:2000/ || true); B=$(curl -s -o /dev/null -m 5 -w '%{http_code}' http://localhost:3112/v1/health || true)
+              if [ -n "$A" ] && [ "$A" != "000" ] && [ "$B" = "200" ]; then echo "sandbox runner answered HTTP $A and the API health check HTTP $B after about $((i*10)) s" | tee "$1"; return 0; fi
+              sleep 10
+            done
+            echo "the sandbox did not become ready within 10 minutes" | tee "$1"; return 1
+          }
+          FILES_S3="-f docker-compose.yaml -f docker-compose.images.yml -f docker-compose.c1-valkey.yml -f docker-compose.c1-s3standin.yml"
+          FILES_MINIO="-f docker-compose.yaml -f docker-compose.images.yml -f docker-compose.c1-valkey.yml -f docker-compose.c1-minio.yml"
+          # Stops the stand-in set-up (keeping its logs) and starts again on Valkey + MinIO. Usage: start_on_minio <why>
+          start_on_minio() {
+            for s in file_server api service-worker sandbox-runner redis objectstore egress_gateway; do docker compose $FILES_S3 logs --no-color --tail 200 "$s" > "../evidence/05a_log_$s.txt" 2>&1 || true; done
+            docker compose $FILES_S3 down -v --remove-orphans >/dev/null 2>&1 || true
+            echo "$1 Starting again on Valkey + MinIO so the other tests can run." | tee ../evidence/05b_note.txt
+            test -n "$C1_MINIO" || { echo "no MinIO image could be pulled either" | tee -a ../evidence/05b_note.txt; return 1; }
+            docker compose $FILES_MINIO pull 2>&1 | tee ../evidence/05b_pull.log | tail -15
+            docker compose $FILES_MINIO up -d 2>&1 | tee ../evidence/05b_up.log
+            echo "COMPOSE_FILES=$FILES_MINIO" >> "$GITHUB_ENV"; echo "C1_STORE=minio" >> "$GITHUB_ENV"; echo "C1_S3_ENDPOINT=http://localhost:19000" >> "$GITHUB_ENV"
+            R=0; wait_ready ../evidence/05b_ready.txt || R=$?
+            docker compose $FILES_MINIO ps -a | tee ../evidence/05b_services.txt
+            return $R
+          }
+          SHEOF_C1
+          python3 -m py_compile c1_checks.py && bash -n c1_lib.sh && echo "test files written"
+          cp c1_checks.py mint.js c1_lib.sh evidence/
+      - name: 4. Find the sandbox's published images
+        working-directory: sandbox
+        run: |
+          cat > docker-compose.images.yml <<'YAML'
+          services:
+            api:
+              build: !reset null
+              image: ghcr.io/librechat-ai/code-interpreter-api:${CODEAPI_IMAGE_TAG:?set CODEAPI_IMAGE_TAG}
+              pull_policy: missing
+            service-worker:
+              build: !reset null
+              image: ghcr.io/librechat-ai/code-interpreter-worker:${CODEAPI_IMAGE_TAG:?set CODEAPI_IMAGE_TAG}
+              pull_policy: missing
+            file_server:
+              build: !reset null
+              image: ghcr.io/librechat-ai/code-interpreter-file-server:${CODEAPI_IMAGE_TAG:?set CODEAPI_IMAGE_TAG}
+              pull_policy: missing
+            egress_gateway:
+              build: !reset null
+              image: ghcr.io/librechat-ai/code-interpreter-egress-gateway:${CODEAPI_IMAGE_TAG:?set CODEAPI_IMAGE_TAG}
+              pull_policy: missing
+            tool_call_server:
+              build: !reset null
+              image: ghcr.io/librechat-ai/code-interpreter-tool-call-server:${CODEAPI_IMAGE_TAG:?set CODEAPI_IMAGE_TAG}
+              pull_policy: missing
+            sandbox-runner:
+              build: !reset null
+              image: ghcr.io/librechat-ai/code-interpreter-sandbox-runner:${CODEAPI_IMAGE_TAG:?set CODEAPI_IMAGE_TAG}
+              pull_policy: missing
+          YAML
+          TAG=""
+          for t in "sha-$SANDBOX_COMMIT" "sha-${SANDBOX_COMMIT:0:7}"; do
+            if docker manifest inspect "ghcr.io/librechat-ai/code-interpreter-sandbox-runner:$t" >/dev/null 2>>../evidence/03_image_lookup.txt; then TAG="$t"; break; fi
+            echo "no published image with tag $t" | tee -a ../evidence/03_image_lookup.txt
+          done
+          echo "image tag: ${TAG:-none}" | tee -a ../evidence/03_image_lookup.txt
+          test -n "$TAG"   # on 25 Nov the published images for this commit were found; stop here if they are gone
+          echo "CODEAPI_IMAGE_TAG=$TAG" >> "$GITHUB_ENV"
+          echo "CODEAPI_BRIDGE_TOKEN=$(openssl rand -hex 32)" >> "$GITHUB_ENV"
+          echo "KVM_ENABLED=true" >> "$GITHUB_ENV"
+          echo "CODEAPI_HARDENED_SANDBOX_MODE=true" >> "$GITHUB_ENV"
+      - name: 5. Find a Valkey image, an S3-style stand-in image, and a MinIO image as a fallback
+        working-directory: sandbox
+        run: |
+          pick() { for img in "$@"; do if docker pull -q "$img" >/dev/null 2>>../evidence/04_store_images.txt; then echo "$img"; return; fi; echo "could not pull $img" >> ../evidence/04_store_images.txt; done; }
+          VALKEY=$(pick valkey/valkey:8-alpine valkey/valkey:8 valkey/valkey:latest)
+          S3STANDIN=$(pick motoserver/moto:latest ghcr.io/getmoto/motoserver:latest)
+          MINIO=$(pick cgr.dev/chainguard/minio:latest quay.io/minio/minio minio/minio:latest)
+          { echo "Valkey image: ${VALKEY:-none}"; echo "S3-style stand-in image: ${S3STANDIN:-none}"; echo "MinIO image (fallback only): ${MINIO:-none}"; } | tee -a ../evidence/04_store_images.txt
+          test -n "$VALKEY"
+          echo "C1_VALKEY=$VALKEY" >> "$GITHUB_ENV"; echo "C1_S3STANDIN=$S3STANDIN" >> "$GITHUB_ENV"; echo "C1_MINIO=$MINIO" >> "$GITHUB_ENV"
+          # Settings file A: Valkey in place of Redis, and the S3-style stand-in in place of MinIO.
+          cat > docker-compose.c1-valkey.yml <<YAML
+          services:
+            redis:
+              image: $VALKEY
+              command: valkey-server --requirepass localdev --appendonly yes
+          YAML
+          cat > docker-compose.c1-s3standin.yml <<YAML
+          services:
+            objectstore:
+              image: ${S3STANDIN:-none}
+              container_name: objectstore
+              ports:
+                - 19500:5000
+            file_server:
+              environment:
+                - MINIO_ENDPOINT=objectstore
+                - MINIO_PORT=5000
+              depends_on: !override
+                - objectstore
+                - redis
+            minio:
+              profiles: ["not-used-in-this-test"]
+          YAML
+          # Settings file B (fallback): keep MinIO, from an image that can be pulled.
+          printf 'services:\n  minio:\n    image: %s\n' "${MINIO:-none}" > docker-compose.c1-minio.yml
+      - name: "6. TEST 9, start: the sandbox on Valkey and the S3-style stand-in"
+        id: start_a
+        continue-on-error: true
+        working-directory: sandbox
+        run: |
+          set -o pipefail
+          source ../c1_lib.sh
+          test -n "$C1_S3STANDIN" || { echo "no S3-style stand-in image could be pulled" | tee ../evidence/05a_up.log; exit 1; }
+          docker compose $FILES_S3 config > ../evidence/05a_compose_config.yaml 2> ../evidence/05a_compose_config_errors.txt || { cat ../evidence/05a_compose_config_errors.txt; exit 1; }
+          docker compose $FILES_S3 pull 2>&1 | tee ../evidence/05a_pull.log | tail -15
+          docker compose $FILES_S3 up -d 2>&1 | tee ../evidence/05a_up.log
+          echo "COMPOSE_FILES=$FILES_S3" >> "$GITHUB_ENV"; echo "C1_STORE=s3standin" >> "$GITHUB_ENV"; echo "C1_S3_ENDPOINT=http://localhost:19500" >> "$GITHUB_ENV"
+          R=0; wait_ready ../evidence/05a_ready.txt || R=$?
+          docker compose $FILES_S3 ps -a | tee ../evidence/05a_services.txt
+          exit $R
+      - name: "6b. Only if step 6 failed: start again on Valkey and MinIO"
+        if: steps.start_a.outcome == 'failure'
+        working-directory: sandbox
+        run: |
+          source ../c1_lib.sh
+          start_on_minio "Step 6 failed: the sandbox did not come up on Valkey + the S3-style stand-in (see the 05a files)."
+      - name: "7. TEST 9: is it really Valkey, and do the sandbox's own 11 checks pass on it?"
+        continue-on-error: true
+        working-directory: sandbox
+        run: |
+          set -o pipefail
+          { echo "store used for files in this run: $C1_STORE"; docker exec redis valkey-cli -a localdev --no-auth-warning info server | grep -i -E 'valkey_version|redis_version|server_name' || true;
+            echo "keys in Valkey before the tests: $(docker exec redis valkey-cli -a localdev --no-auth-warning dbsize)"; } | tee ../evidence/06_valkey.txt
+          R=0; SANDBOX_URL=http://localhost:2000 ./test-sandbox.sh 2>&1 | tee ../evidence/07_sandbox_own_tests.txt || R=$?
+          echo "keys in Valkey after the tests: $(docker exec redis valkey-cli -a localdev --no-auth-warning dbsize)" | tee -a ../evidence/06_valkey.txt
+          exit $R
+      - name: "8. TEST 9: a job writes a file; is the file in the storage?"
+        continue-on-error: true
+        run: |
+          python3 c1_checks.py stores | tee evidence/08_test9_stores.txt
+          NAME=$(cat evidence/test9_file_name.txt 2>/dev/null || echo none)
+          aws --endpoint-url "$C1_S3_ENDPOINT" s3 ls s3://test-bucket --recursive > evidence/08_bucket_listing.txt 2>&1 || true
+          echo "objects in the bucket: $(grep -c . evidence/08_bucket_listing.txt || true)" | tee -a evidence/08_test9_stores.txt
+          if [ -s evidence/08_bucket_listing.txt ] && ! grep -qi "error" evidence/08_bucket_listing.txt; then echo "PASS [9.4] After the job, the storage ($C1_STORE) holds objects written by the sandbox" | tee -a evidence/08_test9_stores.txt
+          else echo "FAIL [9.4] After the job, the storage ($C1_STORE) holds no objects" | tee -a evidence/08_test9_stores.txt; fi
+          echo "keys in Valkey after a job through the API: $(docker exec redis valkey-cli -a localdev --no-auth-warning dbsize)" | tee -a evidence/06_valkey.txt
+          # If jobs do not work on the stand-in, say so for the next step.
+          if [ "$C1_STORE" = s3standin ] && ! grep -q '"result": "Passed"' evidence/result_test9_stores.json 2>/dev/null; then echo "C1_SWITCH_TO_MINIO=yes" >> "$GITHUB_ENV"; fi
+      - name: "8b. Only if jobs did not work on the stand-in: keep that result, start again on Valkey and MinIO"
+        if: env.C1_SWITCH_TO_MINIO == 'yes'
+        continue-on-error: true
+        working-directory: sandbox
+        run: |
+          source ../c1_lib.sh
+          cp ../evidence/result_test9_stores.json ../evidence/result_test9_stores_on_s3_standin.json
+          start_on_minio "Jobs did not fully work with the S3-style stand-in as the file store (see 08_test9_stores.txt)."
+          cd .. && python3 c1_checks.py stores | tee evidence/08b_test9_stores_on_minio.txt
+          cp evidence/result_test9_stores.json evidence/result_test9_stores_on_minio.json; cp evidence/result_test9_stores_on_s3_standin.json evidence/result_test9_stores.json
+      - name: "9. TEST 3: break-out attempts and speed (local mode still on)"
+        continue-on-error: true
+        run: python3 c1_checks.py breakout | tee evidence/09_test3_breakout_and_speed.txt
+      - name: "10. TEST 3: turn local mode OFF with the sandbox's own set-up script"
+        id: auth_on
+        continue-on-error: true
+        working-directory: sandbox
+        run: |
+          set -o pipefail
+          mkdir -p ../fake-librechat && touch ../fake-librechat/.env
+          node scripts/setup-local-auth-env.js --librechat ../fake-librechat --codeapi-env .env | tee ../evidence/10_setup_script.txt
+          grep -E '^(LOCAL_MODE|CODEAPI_AUTH_PROVIDER|CODEAPI_JWT_ISSUER|CODEAPI_JWT_AUDIENCE|CODEAPI_JWT_ALLOWED_ALGS|CODEAPI_JWT_MAX_TTL_SECONDS)=' .env | tee -a ../evidence/10_setup_script.txt
+          source ../c1_lib.sh
+          docker compose $COMPOSE_FILES up -d 2>&1 | tee ../evidence/10_restart.log
+          sleep 15
+          R=0; wait_ready ../evidence/10_ready.txt || R=$?
+          docker compose $COMPOSE_FILES ps -a | tee ../evidence/10_services.txt
+          docker compose $COMPOSE_FILES logs --no-color api 2>&1 | grep -i -E "LOCAL MODE|verifier|auth" | tail -5 | tee ../evidence/10_api_auth_lines.txt || true
+          exit $R
+      - name: "11. TEST 3: sign-in checks, then the break-out attempts again as two different users"
+        if: steps.auth_on.outcome == 'success'
+        continue-on-error: true
+        run: C1_LIBRECHAT_ENV=fake-librechat/.env C1_MINT=mint.js python3 c1_checks.py auth | tee evidence/11_test3_sign_in.txt
+      - name: Save the logs
+        if: always()
+        working-directory: sandbox
+        run: |
+          F="${COMPOSE_FILES:--f docker-compose.yaml}"
+          docker compose $F ps -a > ../evidence/12_services_final.txt 2>&1 || true
+          for s in sandbox-runner api service-worker egress_gateway tool_call_server file_server redis objectstore minio; do
+            docker compose $F logs --no-color --tail 400 "$s" > "../evidence/log_$s.txt" 2>&1 || true
+          done
+      - name: Summary (read this first)
+        if: always()
+        run: |
+          python3 - <<'PYEOF_SUM' | tee evidence/00_SUMMARY.txt
+          import glob, json, os, re
+          print("C1 tests 3 and 9, run 1 (the sandbox by itself)\n")
+          own = open("evidence/07_sandbox_own_tests.txt", errors="replace").read() if os.path.exists("evidence/07_sandbox_own_tests.txt") else ""
+          print("Sandbox's own checks: %d passed, %d failed" % (len(re.findall(r"\[PASS\]", own)), len(re.findall(r"\[FAIL\]", own))))
+          print("Storage used for files:", os.environ.get("C1_STORE", "none started"))
+          bad = False
+          for f in sorted(glob.glob("evidence/result_*.json")):
+              d = json.load(open(f)); ch = d["checks"]
+              print("\n%s: %s  (held %d, did not hold %d)" % (os.path.basename(f)[7:-5], d["result"], sum(c["ok"] is True for c in ch), sum(c["ok"] is False for c in ch)))
+              for c in ch:
+                  if c["ok"] is False: bad = True; print("   FAIL [%s] %s -> %s" % (c["step"], c["what"], c["detail"][:300]))
+          missing = [n for n in ("test9_stores", "test3_breakout_and_speed", "test3_sign_in") if not os.path.exists("evidence/result_%s.json" % n)]
+          if missing: print("\nDid not run:", missing)
+          print("\nRed lines above are results to read, not necessarily faults in the sandbox. Send the evidence either way.")
+          PYEOF_SUM
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: c1-sandbox-run1-evidence
+          path: evidence/
